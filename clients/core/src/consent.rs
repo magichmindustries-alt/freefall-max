@@ -81,7 +81,9 @@ impl Gate {
     /// earlier run); an error, and no frame, otherwise. `output` gets the
     /// line that says which way it went.
     pub fn check(&mut self, recipients: &[String], output: &mut dyn FnMut(String)) -> Result<(), String> {
-        let before = self.accepted();
+        let stored = self.accepted();
+        // A file the drive yes alone created holds no screen consent yet.
+        let before = stored.clone().filter(|a| !a.contains(NO_SCREEN_YES_YET));
         let new: Vec<&String> = recipients
             .iter()
             .filter(|r| !before.as_ref().is_some_and(|a| a.contains(*r)))
@@ -129,11 +131,80 @@ impl Gate {
             }
             output(format!("consent: accepted for {whom}"));
         }
-        let mut accepted = before.unwrap_or_default();
+        let mut accepted = stored.unwrap_or_default();
+        accepted.remove(NO_SCREEN_YES_YET);
         accepted.extend(recipients.iter().cloned());
         self.remember(accepted)?;
         output_sharing(&self.sharing, output);
         Ok(())
+    }
+}
+
+/// Kept while the file holds the drive yes but no screen consent yet.
+const NO_SCREEN_YES_YET: &str = "(no screen consent yet)";
+
+/// The name the drive-mode yes is kept under, next to the accepted recipients.
+pub const DRIVE: &str = "drive mode: the real mouse and keyboard";
+
+/// The drive-mode question, as the terminal and the app ask it.
+pub const DRIVE_QUESTION: &str = "Drive mode lets Freefall move your real mouse and press keys anywhere on your \
+     screen, in any app, like a person at your desk. It can click the wrong thing. Moving your mouse or pressing \
+     a key takes over at once, and Esc twice stops everything. ";
+
+impl Gate {
+    /// Ok once the user allowed drive mode (now or on an earlier run); an
+    /// error, and no input posted, otherwise. Kept like the recipients: one
+    /// yes, until the consent file is deleted.
+    pub fn check_drive(&mut self, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        let before = self.accepted();
+        if before.as_ref().is_some_and(|a| a.contains(DRIVE)) {
+            output("drive: allowed on an earlier run".into());
+            return Ok(());
+        }
+        if self.yes {
+            output("drive: allowed with --yes".into());
+        } else {
+            let answer = (self.ask)(&format!(
+                "{DRIVE_QUESTION}Press Enter to allow Drive mode, or type n and Enter to stay out of it: "
+            ));
+            let yes = answer.as_deref().is_some_and(|a| {
+                let a = a.trim().to_ascii_lowercase();
+                a.is_empty() || a == "y" || a == "yes"
+            });
+            if !yes {
+                return Err(match answer {
+                    None => "drive mode needs your yes, and no one could answer (no terminal). Run it in a \
+                             terminal, or allow Drive mode in the app's Settings."
+                        .into(),
+                    Some(_) => "drive mode not allowed: you said no".into(),
+                });
+            }
+            output("drive: allowed".into());
+        }
+        // No screen consent yet: say so, so the drive yes is not read as one.
+        let mut accepted = before.unwrap_or_else(|| BTreeSet::from([NO_SCREEN_YES_YET.to_string()]));
+        accepted.insert(DRIVE.to_string());
+        self.remember(accepted)
+    }
+
+    /// Whether drive mode was allowed on an earlier run (the app shows its
+    /// switch on without asking again).
+    pub fn drive_allowed(&self) -> bool {
+        self.accepted().is_some_and(|a| a.contains(DRIVE))
+    }
+
+    /// Take the drive-mode yes back (the app's switch turned off).
+    pub fn revoke_drive(&self) -> Result<(), String> {
+        match self.accepted() {
+            Some(mut a) => {
+                if a.remove(DRIVE) {
+                    self.remember(a)
+                } else {
+                    Ok(())
+                }
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -325,6 +396,42 @@ mod tests {
             out,
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn drive_asks_once_and_never_stands_in_for_the_screen_yes() {
+        let d = dir("drive");
+        let path = d.join(FILE);
+        let mut out = Vec::new();
+        // No, then no terminal: refused, nothing kept.
+        let (mut g, _) = gate(&path, false, &[Some("n\n")]);
+        assert_eq!(
+            g.check_drive(&mut |l| out.push(l)),
+            Err("drive mode not allowed: you said no".into())
+        );
+        let (mut g, _) = gate(&path, false, &[None]);
+        assert!(g.check_drive(&mut |l| out.push(l)).unwrap_err().contains("no terminal"));
+        assert!(!path.exists());
+        // Enter: allowed and kept; the next run does not ask.
+        let (mut g, asked) = gate(&path, false, &[Some("\n")]);
+        g.check_drive(&mut |l| out.push(l)).unwrap();
+        assert!(asked.borrow()[0].contains("move your real mouse"));
+        let (mut g, asked) = gate(&path, false, &[]);
+        g.check_drive(&mut |l| out.push(l)).unwrap();
+        assert!(asked.borrow().is_empty());
+        assert!(g.drive_allowed());
+        // The drive yes is not the first screen yes, even for a local-only run.
+        let (mut g, asked) = gate(&path, false, &[Some("\n")]);
+        g.check(&[], &mut |l| out.push(l)).unwrap();
+        assert_eq!(asked.borrow().len(), 1, "the screen question was still asked");
+        let (mut g, asked) = gate(&path, false, &[]);
+        g.check(&[], &mut |l| out.push(l)).unwrap();
+        assert!(asked.borrow().is_empty(), "now both are kept");
+        assert!(g.drive_allowed());
+        // Revoked: asked again.
+        g.revoke_drive().unwrap();
+        assert!(!g.drive_allowed());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

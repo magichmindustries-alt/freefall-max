@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.at", "ax.seen", "ax.find", "ax.text", "speech.pause", "speech.done", "say.later", "screen.early", "live", "voice.out", "draw", "draw.visible", "routines"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -76,7 +76,7 @@
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
-          "live.state", "live.transcript", "live.activity", "ax.query"
+          "live.state", "live.transcript", "live.activity", "ax.query", "speech.pause", "speech.done", "screen.want", "say.later"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
         "session": {"type": ["string", "null"], "maxLength": 128},
@@ -86,7 +86,7 @@
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.create"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/SessionCreate"}}}},
         {"if": {"properties": {"type": {"const": "input.text.append"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputTextAppend"}}}},
-        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
+        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioEnd"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
@@ -114,7 +114,11 @@
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
         {"if": {"properties": {"type": {"const": "live.transcript"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveTranscript"}}}},
         {"if": {"properties": {"type": {"const": "live.activity"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveActivity"}}}},
-        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}}
+        {"if": {"properties": {"type": {"const": "ax.query"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/AXQuery"}}}},
+        {"if": {"properties": {"type": {"const": "speech.pause"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SpeechPause"}}}},
+        {"if": {"properties": {"type": {"const": "speech.done"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SpeechDone"}}}},
+        {"if": {"properties": {"type": {"const": "say.later"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SayLater"}}}},
+        {"if": {"properties": {"type": {"const": "screen.want"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ScreenWant"}}}}
       ]
     },
     "BrainEnvelope": {
@@ -122,9 +126,18 @@
       "required": ["type", "id", "session", "ts", "data"]
     },
     "Empty": {
-      "x-events": ["input.audio.end", "live.stop"], "x-direction": "client-to-brain",
+      "x-events": ["live.stop"], "x-direction": "client-to-brain",
       "type": "object", "additionalProperties": false, "properties": {},
       "examples": [{}]
+    },
+    "InputAudioEnd": {
+      "x-events": ["input.audio.end"], "x-direction": "client-to-brain",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "over_voice": {"type": "boolean", "description": "true: the app was reading a reply aloud during this recording, so some of the words may be its own coming back through the microphone."},
+        "pointer": {"type": "object", "required": ["x", "y"], "additionalProperties": false, "properties": {"x": {"type": "number"}, "y": {"type": "number"}}, "description": "Where the pointer was when the talk keys were let go."}
+      },
+      "examples": [{}, {"over_voice": true}]
     },
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
@@ -294,7 +307,11 @@
                      "description": "The focused element of the target app (the frontmost app without a target): what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value.",
                      "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}},
         "frames_held": {"type": "string", "maxLength": 200, "description": "Present while the client has held every frame for about 2 s because it cannot hide a password field or has no Accessibility access: the reason. The brain starts no turn and Live acts on nothing until it is gone and a newer frame arrives."},
-        "frames_held_since": {"type": "number", "description": "Session clock time the hold began."}
+        "frames_held_since": {"type": "number", "description": "Session clock time the hold began."},
+        "window_title": {"type": "string", "maxLength": 200, "description": "The front window's title. Like windows, sent only while the whole screen is shared (no target app): the frames show both."},
+        "windows": {"type": "array", "maxItems": 12, "description": "The other open windows, topmost first, minimized ones too. With it the brain knows an app is open before the model looks for it again.",
+                    "items": {"type": "object", "required": ["app", "title"], "additionalProperties": false,
+                              "properties": {"app": {"type": "string", "maxLength": 200}, "title": {"type": "string", "maxLength": 200}}}}
       },
       "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}]
     },
@@ -352,7 +369,19 @@
         "app": {"type": ["string", "null"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
-        "frame": {"$ref": "#/$defs/Size"}
+        "frame": {"$ref": "#/$defs/Size"},
+        "under": {"type": "object", "required": ["role", "name", "window", "app"], "additionalProperties": false,
+                  "description": "The answer to ax.query with at or focus: what a user would read there (never a value), the title of its window and that window's app. at: only when the words asked for (name) are somewhere else than the point asked about: the middle of the element that has them, in pixels of the newest frame. Absent: the client cannot tell.",
+                  "properties": {"role": {"type": "string"}, "name": {"type": "string", "maxLength": 200}, "window": {"type": "string", "maxLength": 200}, "app": {"type": "string", "maxLength": 200},
+                                 "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}},
+        "seen": {"type": "array", "maxItems": 400, "description": "The answer to ax.query with seen: what can be pressed or typed in, in the window in front and its open menus (the names a user reads, never a value), each with its middle in pixels of the newest frame. Absent: the client cannot tell, or not in time.",
+                 "items": {"type": "object", "required": ["role", "name", "x", "y"], "additionalProperties": false,
+                           "properties": {"role": {"type": "string"}, "name": {"type": "string", "maxLength": 200}, "x": {"type": "integer"}, "y": {"type": "integer"}, "on": {"type": "boolean", "description": "A switch, a check box or a button that stays pressed: whether it is on. Absent: it is none of these, or it cannot be told."}}}},
+        "found": {"type": "array", "maxItems": 50, "description": "The answer to ax.query with find: where those words stand in the text that has keyboard focus, whole words only, first to last: the left end of the first letter and the right end of the last, half way up the line, in pixels of the newest frame. Never the text itself. Absent: the client cannot tell (no text there, or a password).",
+                  "items": {"type": "object", "required": ["x1", "y1", "x2", "y2", "before", "after"], "additionalProperties": false,
+                            "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"},
+                                           "before": {"type": "boolean", "description": "A space stands just before the words."}, "after": {"type": "boolean", "description": "A space stands just after them."}}}},
+        "text": {"type": "string", "maxLength": 6000, "description": "The answer to ax.query with text: the text that has keyboard focus, line breaks as one newline. Absent: there is none, it is a password or too long, or something the brain uses is not on this computer."}
       },
       "examples": [{"query_id": "ax_1", "app": "FixtureApp", "elements": [{"role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}], "frame": [1280, 800]}]
     },
@@ -533,8 +562,46 @@
       "x-events": ["ax.query"], "x-direction": "brain-to-client", "x-swift": "AXQuery",
       "description": "Only sent to clients whose session.create capabilities include ax.query. The answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
       "type": "object", "required": ["query_id"], "additionalProperties": false,
-      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
-      "examples": [{"query_id": "ax_1"}]
+      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]},
+                     "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Only to clients with ax.at: name what is at this point of the newest frame (ax.result under), with no element list."},
+                     "name": {"type": "string", "maxLength": 200, "description": "With at: the words the model read there. When the element at the point does not carry them, the client answers with the nearest one in that window that does, and its middle in under.at."},
+                     "focus": {"type": "boolean", "description": "Only to clients with ax.at: the same for what has keyboard focus."},
+                     "seen": {"type": "boolean", "description": "Only to clients with ax.seen: list what can be pressed or typed in, in the window in front (ax.result seen)."},
+                     "find": {"type": "string", "maxLength": 200, "description": "Only to clients with ax.find: where these words stand in the text that has keyboard focus (ax.result found)."},
+                     "text": {"type": "boolean", "description": "Only to clients with ax.text, and only when the planner runs on this computer: the text that has keyboard focus (ax.result text)."}},
+      "examples": [{"query_id": "ax_1"}, {"query_id": "at_1", "at": [640, 360], "name": "Search"}, {"query_id": "seen_1", "seen": true}]
+    },
+    "SpeechPause": {
+      "x-events": ["speech.pause"], "x-direction": "brain-to-client", "x-swift": "SpeechPause",
+      "description": "Only sent to clients whose session.create capabilities include speech.pause, while they stream an utterance: the sentence so far hangs in the air (\"search for ...\"). Wait this much quiet for the rest before the utterance counts as over.",
+      "type": "object", "required": ["wait_ms"], "additionalProperties": false,
+      "properties": {"wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000}},
+      "examples": [{"wait_ms": 2500}]
+    },
+    "SpeechDone": {
+      "x-events": ["speech.done"], "x-direction": "brain-to-client", "x-swift": "SpeechDone",
+      "description": "Only sent to clients whose session.create capabilities include speech.done, once for each input.audio.end: that utterance is dealt with. A task it starts is named (task.updated) before this, so a client that waits for nothing else may leave without losing what the user said.",
+      "type": "object", "additionalProperties": false,
+      "properties": {},
+      "examples": [{}]
+    },
+    "SayLater": {
+      "x-events": ["say.later"], "x-direction": "brain-to-client", "x-swift": "SayLater",
+      "description": "Only sent to clients whose session.create capabilities include say.later: a timer or a reminder. The client shows and reads out the text after after_ms, whether it is connected then or not. The same id again replaces it; without text it is forgotten.",
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "text": {"type": "string", "maxLength": 1000},
+        "after_ms": {"type": "integer", "minimum": 0}
+      },
+      "examples": [{"id": "a1b2c3", "text": "Time's up. 10 minutes are over.", "after_ms": 600000}, {"id": "a1b2c3"}]
+    },
+    "ScreenWant": {
+      "x-events": ["screen.want"], "x-direction": "brain-to-client", "x-swift": "ScreenWant",
+      "description": "Only sent to clients whose session.create capabilities include screen.early, in a pause of an utterance: send one frame now, with its client.state, so the brain can tell whether the words are about the screen and think ahead. The client answers only when nothing the brain uses leaves this computer.",
+      "type": "object", "additionalProperties": false,
+      "properties": {},
+      "examples": [{}]
     }
   }
 }

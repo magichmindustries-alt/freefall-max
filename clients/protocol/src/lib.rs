@@ -55,6 +55,10 @@ pub mod ev {
     pub const LIVE_TRANSCRIPT: &str = "live.transcript";
     pub const LIVE_ACTIVITY: &str = "live.activity";
     pub const AX_QUERY: &str = "ax.query";
+    pub const SPEECH_PAUSE: &str = "speech.pause";
+    pub const SPEECH_DONE: &str = "speech.done";
+    pub const SAY_LATER: &str = "say.later";
+    pub const SCREEN_WANT: &str = "screen.want";
 }
 
 pub const CLIENT_TO_BRAIN: [&str; 19] = [
@@ -78,7 +82,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 19] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -94,10 +98,54 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::LIVE_TRANSCRIPT,
     ev::LIVE_ACTIVITY,
     ev::AX_QUERY,
+    ev::SPEECH_PAUSE,
+    ev::SPEECH_DONE,
+    ev::SAY_LATER,
+    ev::SCREEN_WANT,
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+
+/// Sent only by a client with an overlay that draws every `x-draw` line.
+pub const DRAW_CAPABILITY: &str = "draw";
+/// Sent by a client that listens all the time: the brain ignores speech
+/// that was not said to the computer.
+pub const HANDS_FREE_CAPABILITY: &str = "hands_free";
+/// Sent by a client that shares the whole screen and can name what is at a
+/// point of it (`ax.query` with `at` or `focus`): the brain then knows a Send
+/// button when it is about to click one.
+pub const NAMES_POINTS_CAPABILITY: &str = "ax.at";
+/// Sent by a client that shares the whole screen and can list what is in the
+/// window in front (`ax.query` with `seen`): the brain then clicks where a
+/// button is, not where the model thinks it is.
+pub const LISTS_FRONT_CAPABILITY: &str = "ax.seen";
+/// `session.create`: this client can tell where words stand in the text that
+/// has the keyboard focus (`ax.query` with `find`): "change cat to dog" then
+/// needs no model that reads the picture.
+pub const FINDS_WORDS_CAPABILITY: &str = "ax.find";
+/// session.create capability: the client also sends the open text itself when
+/// it is asked to (`ax.query` with `text`), so a change to it can be written
+/// out in full. Only when everything the brain uses is on this computer.
+pub const READS_TEXT_CAPABILITY: &str = "ax.text";
+/// Longer than this it is not sent.
+pub const MAX_TEXT: usize = 6000;
+/// Sent by a client that streams speech as it is said and keeps reading the
+/// brain meanwhile: a task may start in a pause, and `speech.pause` asks for
+/// more time when a sentence is not over.
+pub const SPEECH_PAUSE_CAPABILITY: &str = "speech.pause";
+/// session.create capability: the brain answers every `input.audio.end` with
+/// one `speech.done`, once what was said is dealt with, so the client knows
+/// when nothing it sent is still being heard.
+pub const SPEECH_DONE_CAPABILITY: &str = "speech.done";
+/// Sent by a client that can say something later by itself (`say.later`):
+/// timers and reminders. No connection is open between two requests.
+pub const SAY_LATER_CAPABILITY: &str = "say.later";
+/// Sent by a client that listens all the time: while someone is still
+/// talking the brain may ask for one frame (`screen.want`), to tell whether
+/// the words are about the screen and to think ahead. Answered only when
+/// nothing the brain uses leaves this computer.
+pub const SCREEN_EARLY_CAPABILITY: &str = "screen.early";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -258,7 +306,7 @@ pub struct ConfirmReply {
     pub approved: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
@@ -272,6 +320,35 @@ pub struct ClientState {
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// The element with keyboard focus: what Space, Return and typed text
+    /// land on. Sent only where the brain already sees that app (the whole
+    /// screen, or focus inside the target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
+    /// The front window's title. With `windows`, only where the whole screen
+    /// is shared: the picture shows them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    /// The other open windows, topmost first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<OpenWindow>>,
+}
+
+/// One entry of `client.state.windows`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct OpenWindow {
+    pub app: String,
+    pub title: String,
+}
+
+/// `client.state.ax_focus`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxFocus {
+    pub role: String,
+    pub title: String,
+    /// The last command that had run when focus was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cmd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -323,6 +400,97 @@ pub struct AxResult {
     pub elements: Vec<AxElement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// The answer to `at` or `focus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<AxUnder>,
+    /// The answer to `seen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Vec<AxSeen>>,
+    /// The answer to `find`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<Vec<AxFound>>,
+    /// The answer to `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// `ax.result.found`: the left end of the first letter and the right end of
+/// the last one, half way up the line, in pixels of the newest frame.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AxFound {
+    pub x1: i64,
+    pub y1: i64,
+    pub x2: i64,
+    pub y2: i64,
+    /// Whether a space stands just before and just after them.
+    pub before: bool,
+    pub after: bool,
+}
+
+/// `ax.result.seen`: one thing in the front window that can be pressed or
+/// typed in, with its middle in pixels of the newest frame.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AxSeen {
+    pub role: String,
+    pub name: String,
+    pub x: i64,
+    pub y: i64,
+    /// Whether a switch, a check box or a button that stays pressed is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+}
+
+/// `input.audio.end`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InputAudioEnd {
+    /// The app was reading a reply aloud during this recording: some of the
+    /// words may be its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_voice: Option<bool>,
+    /// Where the pointer was when the talk keys were let go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
+}
+
+/// `speech.pause`: the sentence hangs in the air ("search for ..."). Wait
+/// this long for the rest before the utterance counts as over.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SpeechPause {
+    pub wait_ms: u64,
+}
+
+/// `speech.done`: the utterance is dealt with; a task it starts was named
+/// (`task.updated`) before this.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct SpeechDone {}
+
+/// `say.later`: a timer or a reminder. The same `id` replaces it, and
+/// without `text` it is forgotten.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SayLater {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u64>,
+}
+
+/// `screen.want`: one frame now, with its `client.state`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ScreenWant {}
+
+/// `ax.result.under`: what a user would read at a point of the screen.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxUnder {
+    pub role: String,
+    pub name: String,
+    pub window: String,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 2]>,
 }
 
 // ------------------------------------------------------------------ brain -> client
@@ -383,6 +551,11 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    /// The line took the brain's fast path, which assumes accessibility
+    /// focus and no click: a client that would click answers
+    /// `ax_focus_failed`, and the brain checks the line as a click.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ax_only: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -421,6 +594,25 @@ pub struct AxQuery {
     pub query_id: String,
     #[serde(default)]
     pub app: Option<String>,
+    /// `ax.at`: name what is at this point of the newest frame instead.
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
+    /// With `at`: the words read there. When something else close by carries
+    /// them, that is the answer, with its middle in `AxUnder.at`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `ax.at`: name what has keyboard focus instead.
+    #[serde(default)]
+    pub focus: Option<bool>,
+    /// `ax.seen`: list what can be pressed or typed in, in the front window.
+    #[serde(default)]
+    pub seen: Option<bool>,
+    /// `ax.find`: where these words stand in the text with the focus.
+    #[serde(default)]
+    pub find: Option<String>,
+    /// `ax.text`: the text with the focus itself.
+    #[serde(default)]
+    pub text: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -441,6 +633,10 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    SpeechPause(SpeechPause),
+    SpeechDone(SpeechDone),
+    SayLater(SayLater),
+    ScreenWant(ScreenWant),
     Other(String),
 }
 
@@ -469,6 +665,10 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::SPEECH_PAUSE => BrainEvent::SpeechPause(data(&env)?),
+            ev::SPEECH_DONE => BrainEvent::SpeechDone(data(&env)?),
+            ev::SAY_LATER => BrainEvent::SayLater(data(&env)?),
+            ev::SCREEN_WANT => BrainEvent::ScreenWant(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

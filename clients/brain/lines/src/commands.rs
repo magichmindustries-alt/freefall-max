@@ -167,6 +167,10 @@ pub(crate) struct Res {
     pub click_count: PyRe,
     pub task_id: PyRe,
     pub fence_tag: PyRe,
+    /// A verb word then punctuation and more words: "Wait, looking...".
+    pub sentence: PyRe,
+    pub clicks: PyRe,
+    pub signed: PyRe,
 }
 
 const NUM: &str = r"-?\d+(?:\.\d+)?";
@@ -189,6 +193,9 @@ pub(crate) fn res() -> &'static Res {
             click_count: PyRe::plain(r"x[1-3]"),
             task_id: PyRe::plain(r"[0-9]{1,18}"),
             fence_tag: PyRe::plain(r"[A-Za-z0-9_-]+"),
+            sentence: PyRe::plain(r"[,;!?.]\s+\S"),
+            clicks: PyRe::plain(r"[Cc][Ll][Ii][Cc][Kk][Ss]\b(.*)$"),
+            signed: PyRe::plain(r"-?\d"),
         }
     })
 }
@@ -295,6 +302,56 @@ fn nums(tokens: &[&str], n: usize) -> Option<Vec<i64>> {
         return None;
     }
     tokens[..n].iter().map(|t| number(t)).collect()
+}
+
+/// Clicks in one `clicks` line, and by such lines in one task.
+pub const MAX_CLICKS: i64 = 200;
+pub const MAX_CLICKS_PER_TASK: i64 = 400;
+
+fn clicks_usage() -> String {
+    format!("clicks needs X Y N, or X1 Y1 X2 Y2 COLS ROWS (at most {MAX_CLICKS} clicks)")
+}
+
+/// `clicks X Y N` (N clicks on one spot) or `clicks X1 Y1 X2 Y2 COLS ROWS`
+/// (one in the middle of each cell of a grid over that area) as plain `click`
+/// lines. None: not such a line; Err: why not.
+pub fn expand_clicks(line: &str) -> Option<Result<Vec<String>, String>> {
+    let r = res();
+    let s = clean(line);
+    let m = r.clicks.match_(&s)?;
+    let rest = strip(group(&m, 1)).to_string();
+    r.signed.match_(&rest)?;
+    let spaced = r.sep.sub(&rest, 0, |_| " ".to_string());
+    let tokens: Vec<&str> = spaced.split(' ').collect();
+    let bad = || Some(Err(clicks_usage()));
+    let Some(v) = nums(&tokens, tokens.len()) else {
+        return bad();
+    };
+    if !matches!(v.len(), 3 | 6) || v.iter().any(|n| *n < 0) {
+        return bad();
+    }
+    if v.len() == 3 {
+        let (x, y, n) = (v[0], v[1], v[2]);
+        if !(1..=MAX_CLICKS).contains(&n) {
+            return bad();
+        }
+        return Some(Ok(vec![format!("click {x} {y}"); n as usize]));
+    }
+    let (cols, rows) = (v[4], v[5]);
+    if cols < 1 || rows < 1 || cols * rows > MAX_CLICKS {
+        return bad();
+    }
+    let (x1, x2) = (v[0].min(v[2]), v[0].max(v[2]));
+    let (y1, y2) = (v[1].min(v[3]), v[1].max(v[3]));
+    let mut out = Vec::with_capacity((cols * rows) as usize);
+    for row in 0..rows {
+        let y = y1 + (2 * row + 1) * (y2 - y1) / (2 * rows);
+        for i in 0..cols {
+            let c = if row % 2 == 1 { cols - 1 - i } else { i };
+            out.push(format!("click {} {y}", x1 + (2 * c + 1) * (x2 - x1) / (2 * cols)));
+        }
+    }
+    Some(Ok(out))
 }
 
 fn starts_with_num(s: &str) -> bool {
@@ -475,6 +532,10 @@ pub fn parse_line(
     let mut verb = alias(&verb_raw);
     let mut rest = strip(group(&m, 2)).to_string();
     if !VERBS.contains(&verb.as_str()) && !draw::is_draw_verb(&verb) {
+        return None;
+    }
+    if first_upper(&verb_word) && r.sentence.match_(&rest).is_some() {
+        // "Wait, looking at it again..." or "Scroll? No.": a sentence.
         return None;
     }
     let raw = s.as_str();
@@ -691,7 +752,11 @@ pub fn parse_line(
         }
         "wait" => {
             let Some(v) = nums(&tokens, 1) else {
-                return bad("wait needs MS".into());
+                return if first_upper(&verb_word) {
+                    None
+                } else {
+                    bad("wait needs MS".into())
+                };
             };
             if !(0..=MAX_WAIT_MS).contains(&v[0]) {
                 return bad(format!("wait must be 0-{MAX_WAIT_MS} ms"));
@@ -809,6 +874,8 @@ pub struct LineParser {
     pub space: String,
     pub elements: Option<Elements>,
     pub windows_keys: bool,
+    /// Clicks this task's `clicks` lines made (the caller carries it over).
+    pub clicks: i64,
 }
 
 impl LineParser {
@@ -838,6 +905,7 @@ impl LineParser {
             height,
             buffer: String::new(),
             count: 0,
+            clicks: 0,
             in_fence: false,
             prose: vec![],
             space: space.into(),
@@ -878,9 +946,28 @@ impl LineParser {
             }
             line = rest;
         }
+        let reject = |why: String, n: &mut i64| {
+            *n += 1;
+            rejected(&clean(&line), why, *n - 1).into_iter().collect()
+        };
+        match expand_clicks(&line) {
+            None => self.one(&line, stripped),
+            Some(Err(why)) => reject(why, &mut self.count),
+            Some(Ok(many)) if self.clicks + many.len() as i64 > MAX_CLICKS_PER_TASK => reject(
+                format!("at most {MAX_CLICKS_PER_TASK} clicks in one task with clicks lines"),
+                &mut self.count,
+            ),
+            Some(Ok(many)) => {
+                self.clicks += many.len() as i64;
+                many.into_iter().flat_map(|l| self.one(&l, l.clone())).collect()
+            }
+        }
+    }
+
+    fn one(&mut self, line: &str, stripped: String) -> Vec<Parsed> {
         let p = if self.space == NORM1000 {
             let p = parse_line(
-                &line,
+                line,
                 Some(GRID + 1),
                 Some(GRID + 1),
                 self.count,
@@ -893,7 +980,7 @@ impl LineParser {
             }
         } else {
             parse_line(
-                &line,
+                line,
                 self.width,
                 self.height,
                 self.count,
@@ -913,5 +1000,62 @@ impl LineParser {
                 vec![p]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Vec<String> {
+        let mut p = LineParser::new(Some(1280), Some(720), PIXELS, None, true).unwrap();
+        let mut out = p.feed(text);
+        out.extend(p.flush());
+        out.into_iter()
+            .map(|p| match p {
+                Parsed::Command(c) => format!("{} @{}", c.raw, c.index),
+                Parsed::Rejected(r) => format!("no: {} @{}", r.reason, r.index),
+            })
+            .collect()
+    }
+
+    /// The same table as `test_clicks_become_one_click_each` in the Python suite.
+    #[test]
+    fn clicks_become_one_click_each() {
+        assert_eq!(
+            parse("clicks 5 6 3\n"),
+            ["click 5 6 @0", "click 5 6 @1", "click 5 6 @2"]
+        );
+        assert_eq!(
+            parse("clicks 0, 0, 1200, 600, 3, 2"),
+            [
+                "click 200 150 @0",
+                "click 600 150 @1",
+                "click 1000 150 @2",
+                "click 1000 450 @3",
+                "click 600 450 @4",
+                "click 200 450 @5"
+            ]
+        );
+        assert_eq!(
+            parse("clicks 1200 600 0 0 1 1"),
+            ["click 600 300 @0"],
+            "corners in any order"
+        );
+        let usage = "no: clicks needs X Y N, or X1 Y1 X2 Y2 COLS ROWS (at most 200 clicks) @0";
+        for bad in [
+            "clicks 5 6",
+            "clicks 5 6 0",
+            "clicks 5 6 201",
+            "clicks 0 0 9 9 20 11",
+            "clicks -1 5 5",
+            "clicks 1 2 3 x",
+        ] {
+            assert_eq!(parse(bad), [usage], "{bad}");
+        }
+        assert!(parse("clicks on the button").is_empty(), "a sentence");
+        let many = parse("clicks 5 6 200\nclicks 5 6 200\nclicks 5 6 1\n");
+        assert_eq!(many.len(), 401);
+        assert_eq!(many[400], "no: at most 400 clicks in one task with clicks lines @400");
     }
 }

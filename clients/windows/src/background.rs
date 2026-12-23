@@ -41,7 +41,7 @@ pub enum Msg {
     Sleep { ms: u64 },
 }
 
-fn button_msgs(b: Button) -> (u32, u32, usize) {
+pub fn button_msgs(b: Button) -> (u32, u32, usize) {
     match b {
         Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
         Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
@@ -63,6 +63,10 @@ const MODIFIER_NAMES: [&str; 12] = [
     "rightoption",
     "fn",
 ];
+
+pub fn is_modifier(key: &str) -> bool {
+    MODIFIER_NAMES.contains(&key.to_ascii_lowercase().as_str())
+}
 
 /// The messages for planned events. Mouse events need a point first (every
 /// planned click starts with a move); modifier keys are refused.
@@ -107,7 +111,7 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 }
             }
             PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
-                if MODIFIER_NAMES.contains(&key.to_ascii_lowercase().as_str()) {
+                if is_modifier(key) {
                     return Err("bad_command: shortcuts with modifiers need drive mode on Windows".into());
                 }
                 let vk = match keys::virtual_key(key)? {

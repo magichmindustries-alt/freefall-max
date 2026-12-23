@@ -77,6 +77,7 @@ from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
+from . import email_only
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -1485,8 +1486,10 @@ def search_or_address_field(el: dict) -> bool:
 # Notes or an editor. Exact ids, never a prefix: a vendor also ships chat apps.
 # Browsers, mail and chat apps are never here; Return in their text areas may
 # send. Terminal apps are left out: Return runs the line, and the gate's
-# terminal rules see only the part the agent typed. Windows and Linux report
-# no app the gate can trust, so nothing there is exempt.
+# terminal rules see only the part the agent typed. Windows apps are named
+# "exe:" and their executable's name, as the Windows client reads it from the
+# process (never from the screen or the page). Linux reports no app the gate
+# can trust, so nothing there is exempt.
 #
 # Document apps: any text area or document, unless it or what is around it
 # reads like a chat or a terminal.
@@ -1498,6 +1501,10 @@ DOCUMENT_APPS = frozenset(
         "com.microsoft.word",
         "md.obsidian",
         "net.shinyfrog.bear",
+        "exe:notepad",
+        "exe:wordpad",
+        "exe:winword",
+        "exe:obsidian",
     }
 )
 # Code editors also hold AI chat and prompt boxes (Cursor's agent, VS Code's
@@ -1508,6 +1515,8 @@ CODE_EDITOR_APPS = frozenset(
     {
         "com.apple.dt.xcode",
         "com.microsoft.vscode",
+        "exe:code",
+        "exe:cursor",
         "com.todesktop.230313mzl4w4u92",  # Cursor
         "com.jetbrains.intellij",
         "com.jetbrains.intellij.ce",
@@ -1565,6 +1574,19 @@ def editor_text_area(el: dict, app: str | None) -> bool:
     if app in CODE_EDITOR_APPS:
         return any(CODE_EDITOR_AREA.search(n) for n in element_names(el))
     return True
+
+
+def editor_app_named_by(app: str | None, platform: str | None) -> bool:
+    """Whether `app` is named the way this platform's client names apps: a
+    bundle id from macOS, "exe:<name>" from Windows. A Windows client that
+    sends a Mac bundle id (or a bare name) gets no exemption, nor the reverse."""
+    if not isinstance(app, str):
+        return False
+    if platform == "macos":
+        return not app.lower().startswith("exe:")
+    if platform == "windows":
+        return app.lower().startswith("exe:")
+    return False
 
 
 def return_may_send(el: object, app: str | None = None) -> bool:
@@ -1868,7 +1890,12 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        confirm_for: str = "all",
     ):
+        # "email" (email_only.py): the subclass that can name what is under a
+        # click asks for the few things that still ask; this class then only
+        # keeps its deny rules.
+        self.confirm_for = confirm_for
         self.fast_path = fast_path
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
@@ -2018,6 +2045,8 @@ class SafetyGate:
         return None
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        if self.confirm_for == "email":
+            return False  # what is under the click decides, not a guess about it
         if self.mode != "off" and cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
             # A button press, same risk as a click; the release is where a
             # button fires (hold on one spot, move, release on Delete).
@@ -2206,7 +2235,7 @@ class SafetyGate:
                 # plain Return (Shift at most) in a document or text area of
                 # an editor app the client named.
                 plain = self.keys_down(cmd, held) <= {"return", "shift"}
-                editor = app if plain and self.platform == "macos" else None
+                editor = app if plain and editor_app_named_by(app, self.platform) else None
                 field = next((el for el in self._elements(cmd, targets) if return_may_send(el, editor)), None)
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
@@ -2256,6 +2285,14 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
+        if v.action == "confirm" and self.confirm_for == "email":
+            if v.reason in email_only.QUESTIONS:
+                return v
+            if v.reason.startswith(SYSTEM_REASON):
+                return Verdict("deny", v.reason, v.risk, v.decision_ms, v.backend)
+            if not v.reason.startswith((DEFENDER_REASON, ESCAPED_REASON, "starts another Freefall agent")):
+                return Verdict("allow", v.reason + " (asks only before an email)", v.risk, v.decision_ms, v.backend)
+            return v
         if v.action == "confirm" and not self.confirmations:
             closes = self.closes(cmd)
             if closes:

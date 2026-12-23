@@ -332,7 +332,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+        let img = frame::fit(img, frame::max_edge());
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
@@ -353,6 +353,11 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 impl Capture for WinCapture {
     fn refresh(&mut self) {
         self.refresh_layout();
+    }
+
+    fn pause(&mut self) {
+        // The next grab opens them again (and waits for a first frame).
+        self.streams.clear();
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {

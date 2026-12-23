@@ -58,6 +58,24 @@ SHAPES = (
     "answer",
 )
 DRAW_VERBS = set(SHAPES) | {"clear"}
+
+# A request to mark up the screen ("underline the title", "circle the total",
+# "write call Dana at the top of my screen"): what the model draws for it
+# stays until cleared ("clear the drawings") instead of fading in seconds.
+# Only drawing lines are touched, so a wrong match never acts.
+_DRAWING_REQUEST = re.compile(
+    r"^(?:(?:please|ok|okay|hey|freefall|can you|could you|now)[,\s]+)*"
+    r"(?:draw|sketch|doodle|underline|circle|cross\s+out|strike\s+(?:out|through)|annotate|mark\s+up|outline|"
+    r"highlight|point\s+(?:to|at|out)|label|write\b.*\b(?:my|the)\s+screen\b)",
+    re.I,
+)
+# Shapes that keep: not an eraser, and not the answer card (it has its own time).
+KEEPABLE = set(SHAPES) - {"erase", "answer"}
+
+
+def asks_to_draw(task: str) -> bool:
+    """Does `task` ask for marks on the screen (whose drawings should stay)?"""
+    return bool(_DRAWING_REQUEST.match((task or "").strip()))
 DRAW_ALIASES = {
     "rect": "box",
     "rectangle": "box",

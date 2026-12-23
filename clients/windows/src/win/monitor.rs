@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -33,6 +33,32 @@ fn now() -> f64 {
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+/// When the last one was, in ms on this module's clock (0: none yet), and how
+/// many of them were Escape.
+static USER_INPUT_AT: AtomicU64 = AtomicU64::new(0);
+static ESCAPES: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the user last pressed a key or button or scrolled.
+pub fn since_user_input() -> Option<Duration> {
+    let at = USER_INPUT_AT.load(Ordering::SeqCst);
+    (at != 0).then(|| Duration::from_millis(((now() * 1000.0) as u64).saturating_sub(at)))
+}
+
+/// Times Stop was pressed in the app: a line that is being typed ends there,
+/// as it does for Esc.
+static STOPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn stop_typing() {
+    STOPS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The user's Escape presses and Stops; `u64::MAX` once the hooks are lost.
+pub fn escape_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    ESCAPES.load(Ordering::SeqCst) + STOPS.load(Ordering::SeqCst)
+}
 
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
@@ -43,11 +69,30 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
+/// Pointer moves by the user (untagged), counted on the hook thread. A drive
+/// glide reads it between steps: the user moving the mouse takes over at once.
+static USER_MOVES: AtomicU64 = AtomicU64::new(0);
+
+/// The user's pointer-move count; `u64::MAX` once the hooks are lost.
+pub fn user_move_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
+    USER_MOVES.load(Ordering::SeqCst)
+}
+
 fn forward(e: Option<UserEvent>) {
-    if let Some(e) = &e
-        && hooks::counts_as_user_input(e)
-    {
-        USER_INPUT.fetch_add(1, Ordering::SeqCst);
+    if let Some(e) = &e {
+        if hooks::counts_as_user_input(e) {
+            USER_INPUT.fetch_add(1, Ordering::SeqCst);
+            USER_INPUT_AT.store(((now() * 1000.0) as u64).max(1), Ordering::SeqCst);
+            if matches!(e.kind, UserEventKind::KeyDown { escape: true }) {
+                ESCAPES.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if hooks::is_user_move(e) {
+            USER_MOVES.fetch_add(1, Ordering::SeqCst);
+        }
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()

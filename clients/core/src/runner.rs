@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]
+//!                  [--mouse-speed slow|normal|fast|instant]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation. Drive mode asks once
+//! (`consent::Gate::check_drive`) before anything is captured or posted.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use crate::consent;
 use crate::disclosure;
 use crate::fakes;
 use crate::owner;
+use crate::plan::MouseSpeed;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
@@ -33,6 +36,8 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// How fast the real pointer glides to each point in drive mode.
+    pub mouse_speed: MouseSpeed,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        mouse_speed: MouseSpeed::default(),
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,20 +62,12 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--mouse-speed" => {
+                a.mouse_speed = MouseSpeed::parse(&value()?).ok_or("mouse speed is slow, normal, fast or instant")?
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
-    }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +80,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--mouse-speed slow|normal|fast|instant] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -215,6 +213,20 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    // Drive mode: the user's own yes for the real mouse and keyboard, before
+    // the session tells the brain it may drive. A `--fake` run posts to the
+    // input recorder only, so it needs none. A bare connection check posts
+    // nothing either.
+    if a.mode == Mode::Drive {
+        match &mut hooks.consent {
+            Some(gate) if a.text.is_some() => {
+                gate.check_drive(&mut output)?;
+                cfg.drive_consent = true;
+            }
+            Some(_) => {}
+            None => cfg.drive_consent = true,
+        }
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -751,14 +763,17 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_parses() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args(&s(&["--mode", "drive", "--mouse-speed", "slow"])).unwrap();
+        assert_eq!((drive.mode, drive.mouse_speed), (Mode::Drive, MouseSpeed::Slow));
+        assert_eq!(a.mouse_speed, MouseSpeed::Fast);
+        assert!(parse_args(&s(&["--mouse-speed", "warp"])).is_err());
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

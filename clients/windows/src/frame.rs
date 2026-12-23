@@ -13,8 +13,24 @@ pub struct Bgra {
 
 /// Limit the longer edge before encoding. A second resize by the model
 /// can put its pixel coordinates in a different space than the sent frame
-/// (and the brain refuses frames over 16 MP).
-pub const MAX_EDGE: u32 = 1920;
+/// (and the brain refuses frames over 16 MP). 1280, as the brain's own
+/// capture: a local vision model reads a 1920-wide frame as about twice the
+/// image tokens, and measured on this client's screens qwen4 placed every
+/// click as well at 1280 while each step took 2.0 s instead of 2.7 s.
+pub const MAX_EDGE: u32 = 1280;
+
+/// The longer edge of the frames this client sends: MAX_EDGE, or
+/// FREEFALL_MAX_EDGE (the brain's own name for the same setting). qwen3.5 4B
+/// reads the small print on a page and hits it at 1920 wide (31 of 33 first
+/// clicks right, 27 at 1280) and still answers in 0.3 to 0.7 s.
+pub fn max_edge() -> u32 {
+    edge_from(std::env::var("FREEFALL_MAX_EDGE").ok().as_deref())
+}
+
+fn edge_from(set: Option<&str>) -> u32 {
+    set.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(MAX_EDGE, |v| v.clamp(640, 3840))
+}
 
 /// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
 pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
@@ -56,6 +72,7 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    #[cfg(test)]
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -151,34 +168,64 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     resize(src, w, h)
 }
 
+/// Threads for one resize: a live view takes 10 pictures a second on the
+/// thread that also moves the mouse, so each must cost little.
+const RESIZE_THREADS: usize = 8;
+
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
-    let mut data = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        let y0 = y as u64 * src.height as u64 / h as u64;
-        let y1 = ((y as u64 + 1) * src.height as u64 / h as u64).max(y0 + 1);
-        for x in 0..w {
-            let x0 = x as u64 * src.width as u64 / w as u64;
-            let x1 = ((x as u64 + 1) * src.width as u64 / w as u64).max(x0 + 1);
-            let mut acc = [0u64; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let p = src.px(sx as u32, sy as u32);
-                    for c in 0..4 {
-                        acc[c] += p[c] as u64;
-                    }
-                }
-            }
-            let n = (y1 - y0) * (x1 - x0);
-            let i = (y as usize * w as usize + x as usize) * 4;
-            for c in 0..4 {
-                data[i + c] = (acc[c] / n) as u8;
-            }
-        }
+    let row = w as usize * 4;
+    let mut data = vec![0u8; row * h as usize];
+    if data.is_empty() {
+        return Bgra {
+            width: w,
+            height: h,
+            data,
+        };
     }
+    let columns: Vec<(usize, usize)> = (0..w as u64)
+        .map(|x| {
+            let x0 = x * src.width as u64 / w as u64;
+            let x1 = ((x + 1) * src.width as u64 / w as u64).max(x0 + 1);
+            (x0 as usize, x1 as usize)
+        })
+        .collect();
+    let band = (h as usize).div_ceil(RESIZE_THREADS);
+    std::thread::scope(|s| {
+        for (i, rows) in data.chunks_mut(band * row).enumerate() {
+            let (src, columns) = (&src, &columns);
+            s.spawn(move || {
+                for (k, out) in rows.chunks_mut(row).enumerate() {
+                    resize_row(src, columns, i * band + k, h, out);
+                }
+            });
+        }
+    });
     Bgra {
         width: w,
         height: h,
         data,
+    }
+}
+
+/// Row `y` of `h`: each pixel the average of the source pixels it covers.
+fn resize_row(src: &Bgra, columns: &[(usize, usize)], y: usize, h: u32, out: &mut [u8]) {
+    let y0 = y as u64 * src.height as u64 / h as u64;
+    let y1 = ((y as u64 + 1) * src.height as u64 / h as u64).max(y0 + 1);
+    let stride = src.width as usize * 4;
+    for (&(x0, x1), px) in columns.iter().zip(out.chunks_exact_mut(4)) {
+        let mut acc = [0u64; 4];
+        for sy in y0..y1 {
+            let start = sy as usize * stride;
+            for p in src.data[start + x0 * 4..start + x1 * 4].chunks_exact(4) {
+                for c in 0..4 {
+                    acc[c] += p[c] as u64;
+                }
+            }
+        }
+        let n = (y1 - y0) * (x1 - x0) as u64;
+        for c in 0..4 {
+            px[c] = (acc[c] / n) as u8;
+        }
     }
 }
 
@@ -275,7 +322,7 @@ mod tests {
             ((2, 4096), (1, 1920)),
             ((1001, 3000), (640, 1920)), // round only the short edge
         ] {
-            let out = fit(Bgra::black(w, h), MAX_EDGE);
+            let out = fit(Bgra::black(w, h), 1920);
             assert_eq!((out.width, out.height), want, "{w}x{h}");
         }
         // Landscape frames keep the size the width cap gave them.
@@ -285,9 +332,25 @@ mod tests {
             ((1920, 1080), (1920, 1080)),
             ((1080, 1920), (1080, 1920)),
         ] {
-            let out = fit(Bgra::black(w, h), MAX_EDGE);
+            let out = fit(Bgra::black(w, h), 1920);
             assert_eq!((out.width, out.height), want, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn the_sent_width_can_be_set() {
+        assert_eq!(edge_from(None), 1280);
+        assert_eq!(edge_from(Some("1920")), 1920);
+        assert_eq!(edge_from(Some("9")), 640);
+        assert_eq!(edge_from(Some("wide")), 1280);
+    }
+
+    #[test]
+    fn a_full_hd_screen_is_sent_at_1280_wide() {
+        let out = fit(Bgra::black(1920, 1080), MAX_EDGE);
+        assert_eq!((out.width, out.height), (1280, 720));
+        let out = fit(Bgra::black(3840, 2160), MAX_EDGE);
+        assert_eq!((out.width, out.height), (1280, 720));
     }
 
     #[test]
@@ -339,9 +402,9 @@ mod tests {
         // A 2160x3840 portrait monitor to the right of a 1920-wide one. The
         // width-only cap sent this as 1920x3413, over the long-edge limit.
         let region = [1920.0, 0.0, 2160.0, 3840.0];
-        let old = downscale(Bgra::black(2160, 3840), MAX_EDGE);
+        let old = downscale(Bgra::black(2160, 3840), 1920);
         assert_eq!((old.width, old.height), (1920, 3413));
-        let out = fit(Bgra::black(2160, 3840), MAX_EDGE);
+        let out = fit(Bgra::black(2160, 3840), 1920);
         assert_eq!((out.width, out.height), (1080, 1920));
         // Each frame pixel covers 2x2 screen pixels; its centre is +1.
         assert_eq!(click(region, &out, 0, 0), (1921.0, 1.0));
@@ -358,7 +421,7 @@ mod tests {
         // A narrow crop that does not divide evenly keeps each axis on
         // its own scale: the last pixel still lands inside the region.
         let region = [0.0, 0.0, 1001.0, 3000.0];
-        let out = fit(Bgra::black(1001, 3000), MAX_EDGE);
+        let out = fit(Bgra::black(1001, 3000), 1920);
         assert_eq!((out.width, out.height), (640, 1920));
         let (x, y) = click(region, &out, 639, 1919);
         assert!(
@@ -371,17 +434,26 @@ mod tests {
     fn clicks_on_a_landscape_frame_map_as_before() {
         // Landscape frames are fitted exactly as the width-only cap did.
         let region = [0.0, 0.0, 3840.0, 2160.0];
-        let out = fit(Bgra::black(3840, 2160), MAX_EDGE);
-        assert_eq!(out, downscale(Bgra::black(3840, 2160), MAX_EDGE));
+        let out = fit(Bgra::black(3840, 2160), 1920);
+        assert_eq!(out, downscale(Bgra::black(3840, 2160), 1920));
         assert_eq!((out.width, out.height), (1920, 1080));
         assert_eq!(click(region, &out, 0, 0), (1.0, 1.0));
         assert_eq!(click(region, &out, 960, 540), (1921.0, 1081.0));
         assert_eq!(click(region, &out, 1919, 1079), (3839.0, 2159.0));
-        // A 1920x1080 screen is sent as it is: one frame pixel per point.
+        // Under a 1920 limit a 1920x1080 screen is kept as it is: one frame
+        // pixel per point.
         let region = [-1920.0, 0.0, 1920.0, 1080.0];
-        let out = fit(Bgra::black(1920, 1080), MAX_EDGE);
+        let out = fit(Bgra::black(1920, 1080), 1920);
         assert_eq!((out.width, out.height), (1920, 1080));
         assert_eq!(click(region, &out, 100, 200), (-1820.0 + 0.5, 200.5));
+        // Sent at 1280 wide, each frame pixel covers 1.5 points; a click on
+        // the frame's centre lands on the screen's centre.
+        let region = [0.0, 0.0, 1920.0, 1080.0];
+        let out = fit(Bgra::black(1920, 1080), MAX_EDGE);
+        let (x, y) = click(region, &out, 640, 360);
+        assert!((959.0..=961.5).contains(&x) && (539.0..=541.5).contains(&y), "{x},{y}");
+        let (x, y) = click(region, &out, 1279, 719);
+        assert!(x < 1920.0 && y < 1080.0 && x > 1917.0 && y > 1077.0, "{x},{y}");
     }
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {

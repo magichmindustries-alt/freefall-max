@@ -61,6 +61,62 @@ on one side and not here fails the tests.
 - A client without UI denies every `confirm.request`.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
+## Always listening
+
+A client that keeps the microphone open advertises `hands_free` in
+`session.create`. It sends only speech (its own voice detection decides),
+one utterance at a time as audio media frames followed by
+`input.audio.end`. For such a session the brain starts a task only when the
+transcript was said to the computer (the decider's `addressed_to_agent`);
+other talk ends with an `error` of code `not_addressed` and starts nothing,
+and so does a decider that cannot tell. A stop word still stops.
+
+In a pause of an utterance the brain may ask a client with the `speech.pause`
+capability to wait longer for the rest (`wait_ms`: "search for ..."). A client
+with `screen.early` answers `screen.want` with one frame and its
+`client.state`, so the brain can tell whether the words are about the screen
+and think ahead; it advertises that only when nothing it sends leaves the
+computer. `input.audio.end.over_voice` says the app was reading a reply aloud
+meanwhile. A client with `speech.done` gets one for each `input.audio.end`,
+once that utterance is dealt with and any task it starts is named, so it
+stays connected until nothing it sent is still being heard. A client with
+`say.later` keeps timers and reminders: it shows and reads out the `text`
+after `after_ms`, connected or not; the same `id` replaces it, and without a
+`text` it is forgotten. The planner's name alone ends with the code `called`: the client
+shows it is listening, and what follows is for the brain.
+
+Otherwise such a client may send no screen frames until the brain names the task it
+heard (`task.updated` with a title, state `active`): the brain sends that
+first, then acts only on a frame received after the request, never on one
+left from an earlier task. Spoken words that run nothing ("start dictation",
+"stop dictation", a stop word with no task) still end as a task that is
+`done` at once, so the client knows the request is over. While a task runs,
+a stop word stops it; "yes" or "no" alone answers an open `confirm.request`;
+anything else said to the computer is added to the task (the planner reads
+it on its next turn) and answered with a short `say`. While dictation is on,
+each utterance is typed where the cursor is, and the idle
+`computer.label.updated` label is `Dictating` instead of `Listening`.
+Dictation and the last scroll ("again") belong to the app that started the
+brain (it proved the owner token), not to one connection: a client may
+connect anew for each request. After each frame such a client sends its
+`client.state` at once; an instant command waits up to 0.3 s for it.
+
+While the whole screen is shared, `client.state` also holds `window_title`
+(the window in front) and `windows` (the other open ones, topmost first): the
+planner reads them on every turn. A client with the `ax.at` capability
+answers an `ax.query` that has `at` (a point of the newest frame) or `focus`
+with `ax.result.under`: the role and name of what is there, its window and
+app, never a value. With `name` it answers for the nearest element in that
+window that carries those words, and `under.at` is where that is. With
+`ax.seen` it lists what can be pressed or typed in, in the window in front
+(`ax.result.seen`: role, name, middle, and `on` for a switch), and with
+`ax.find` where some words stand in the focused text (`ax.result.found`). With `ax.text` it
+also sends that text itself (`ax.result.text`), which the brain asks for only
+when its planner runs on this computer, to write out a change to it ("number
+the lines", "put a title above it"). Config
+`confirm_for = "email"` counts only for the app that started the brain, and
+only with `ax.at`: without it the usual confirmations stay.
+
 ## Saved routines
 
 A client that owns local routines advertises `routines` in `session.create`.

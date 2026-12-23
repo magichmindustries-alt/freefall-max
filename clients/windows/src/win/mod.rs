@@ -6,9 +6,11 @@ pub mod capture;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod own;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;
+use freefall_client_core::plan::MouseSpeed;
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -46,10 +48,21 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with(target, background, MouseSpeed::default())
+}
+
+/// [`backends`] with the drive pointer's glide speed.
+pub fn backends_with(target: Option<TargetBinding>, background: bool, speed: MouseSpeed) -> Result<Backends, String> {
+    // On the whole screen it has a mouse and a keyboard of its own; bound to
+    // one app, the pointer and the keys are kept on that app's windows.
+    let input: Box<dyn freefall_client_core::backend::Input> = match target {
+        None => Box::new(own::OwnInput::new(speed)),
+        Some(_) => Box::new(input::WinInput::with_speed(speed)),
+    };
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input,
         probe: Box::new(probe::WinProbe),
     })
 }

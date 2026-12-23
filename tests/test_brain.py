@@ -1,6 +1,9 @@
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
+from brain_host import as_brain_host
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -186,10 +189,24 @@ def test_step_done_verification_and_timing_table():
     assert "obs" in table and "done" in table
 
 
-def test_no_commands_produces_feedback():
-    brain, provider, backend, _ = make(["I think I should click.\n", 'done "ok"\n'])
-    asyncio.run(brain.run("t"))
-    assert "no valid command lines" in provider.calls[1]["messages"][1].content
+def test_a_reply_of_sentences_is_asked_again_in_the_same_turn():
+    """Live, qwen wrote "Click on Blank Presentation" and no command, and then
+    the same sentence on the next turn: two turns, about 9 s, and nothing ran."""
+    brain, provider, backend, _ = make(["I'll press Escape to close the menu.", 'press escape\ndone "ok"\n'])
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done" and result.turns == 1
+    retry = provider.calls[1]["messages"]
+    assert [m.role for m in retry] == ["system", "user", "assistant", "user"]
+    assert retry[2].content == "I'll press Escape to close the menu." and "No command ran" in retry[3].content
+    assert provider.calls[1]["images"] == provider.calls[0]["images"]  # the same screenshot
+    assert [t.command for t in result.timings] == ["press escape", 'done "ok"']
+
+
+def test_no_commands_after_the_retry_produces_feedback():
+    brain, provider, backend, _ = make(["I think I should click.\n", "Still thinking.\n", 'done "ok"\n'])
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done" and result.turns == 2 and len(provider.calls) == 3
+    assert "no valid command lines" in provider.calls[2]["messages"][1].content
 
 
 def test_note_and_task_commands_update_store():
@@ -545,3 +562,148 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Underline the first line of this note.",
+        "Write test done in red at the top right of my screen.",
+        "circle the save button",
+    ],
+)
+def test_a_drawing_request_ends_once_it_is_drawn(task):
+    """Live: the model drew, then looked for its marks in screenshots that
+    never show them (the overlay is hidden from capture) until max_turns."""
+    brain, provider, _, _ = make(
+        ['line 10 60 200 60 color=red keep\n', 'line 10 60 200 60 color=red keep\n', 'done "ok"\n'],
+        dry_run=False,
+        app_response_timeout_s=0.01,
+        early_done_threshold=None,
+        max_turns=6,
+        draw=True,
+    )
+    result = asyncio.run(brain.run(task))
+    assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "task, first",
+    [
+        ("circle the save button", "circle 40 18 12\nclick 40 18\n"),  # it acted too
+        ("show me the button", "circle 40 18 12\n"),  # not a request to draw
+        ("circle the save button", "click 40 18\n"),  # nothing drawn
+    ],
+)
+def test_a_turn_that_did_more_or_a_task_that_is_not_drawing_keeps_going(task, first):
+    brain, provider, _, _ = make(
+        [first, 'done "ok"\n'],
+        dry_run=False,
+        app_response_timeout_s=0.01,
+        early_done_threshold=None,
+        max_turns=6,
+        draw=True,
+    )
+    result = asyncio.run(brain.run(task))
+    assert result.status == "done" and result.turns == 2
+
+
+def test_a_drawing_request_tells_the_model_to_draw_on_its_first_turn():
+    brain, provider, _, _ = make(['line 10 60 200 60 keep\ndone "ok"\n'], dry_run=False, app_response_timeout_s=0.01)
+    asyncio.run(brain.run("Underline the first line of this note."))
+    assert "This asks for marks on the user's screen" in provider.calls[0]["messages"][1].content
+    brain, provider, _, _ = make(['click 10 10\ndone "ok"\n'], dry_run=False, app_response_timeout_s=0.01)
+    asyncio.run(brain.run("open the first note"))
+    assert "marks on the user's screen" not in provider.calls[0]["messages"][1].content
+
+
+@pytest.mark.parametrize(
+    ("task", "typed", "same"),
+    [
+        ("Type good morning at the end of this note.", " good morning", True),
+        ("type hello", "Hello", True),
+        ("Please write see you in the morning", "See you in the morning.", True),
+        ("Write 'buy milk' on a new line", "\nbuy milk", True),
+        ("type hello in the search box", "hello", True),
+        ("type hello in the box and send it", "hello", False),
+        ("type hello, then save", "hello", False),
+        ("type hello and press enter", "hello", False),
+        ("type a reply to Anna", "Hi Anna", False),
+        ("type good morning", "good", False),
+        ("open Notepad and type hello", "hello", False),
+    ],
+)
+def test_what_counts_as_typing_it_as_asked(task, typed, same):
+    from freefall.brain.loop import typed_what_was_asked
+
+    assert typed_what_was_asked(task, typed) is same
+
+
+def test_a_typing_request_ends_once_it_is_typed(monkeypatch):
+    """Live: "good morning" was typed on three turns in a row."""
+    as_brain_host(monkeypatch, "windows")
+    brain, provider, _, _ = make(['press ctrl+end\ntype " good morning"\n'] * 3, platform="windows")
+    result = asyncio.run(brain.run("Type good morning at the end of this note."))
+    assert (result.status, result.turns, len(provider.calls)) == ("done", 1, 1)
+    brain, provider, _, _ = make(['type "hello"\n', 'press ctrl+s\ndone "saved"\n'], platform="windows")
+    result = asyncio.run(brain.run("type hello and save it"))
+    assert (result.status, result.turns) == ("done", 2)
+
+
+def test_clicks_become_one_click_each():
+    """One line for many clicks: a small model writes about seven `click`
+    lines a second. The same table is in clients/brain/lines commands.rs."""
+    from freefall.commands import Command, LineParser
+
+    def parse(text):
+        p = LineParser(width=1280, height=720)
+        out = p.feed(text) + p.flush()
+        return [f"{c.raw} @{c.index}" if isinstance(c, Command) else f"no: {c.reason} @{c.index}" for c in out]
+
+    assert parse("clicks 5 6 3\n") == ["click 5 6 @0", "click 5 6 @1", "click 5 6 @2"]
+    assert parse("clicks 0, 0, 1200, 600, 3, 2") == [
+        "click 200 150 @0",
+        "click 600 150 @1",
+        "click 1000 150 @2",
+        "click 1000 450 @3",
+        "click 600 450 @4",
+        "click 200 450 @5",
+    ]
+    assert parse("clicks 1200 600 0 0 1 1") == ["click 600 300 @0"]
+    usage = "no: clicks needs X Y N, or X1 Y1 X2 Y2 COLS ROWS (at most 200 clicks) @0"
+    for bad in ("clicks 5 6", "clicks 5 6 0", "clicks 5 6 201", "clicks 0 0 9 9 20 11", "clicks -1 5 5", "clicks 1 2 3 x"):
+        assert parse(bad) == [usage], bad
+    assert parse("clicks on the button") == []
+    many = parse("clicks 5 6 200\nclicks 5 6 200\nclicks 5 6 1\n")
+    assert len(many) == 401
+    assert many[400] == "no: at most 400 clicks in one task with clicks lines @400"
+
+
+def test_every_click_of_a_burst_is_checked_on_its_own():
+    """The gate denies nothing here, but it is asked for each click, and a
+    click outside the screenshot ends the burst."""
+    brain, provider, backend, _ = make(['clicks 100 100 5\ndone "ok"\n'], max_turns=1)
+    result = asyncio.run(brain.run("click it five times"))
+    assert [t.command for t in result.timings][:5] == ["click 100 100"] * 5
+    assert all(t.extra["verdict"] == "allow" for t in result.timings)
+    assert [e.kind for e in backend.posted].count("mouse_down") == 5
+
+
+def test_a_click_request_ends_once_its_clicks_ran():
+    """Live, asked once for a grid of clicks, the model clicked it again on
+    nine more turns, up to the turn limit."""
+    grid = "clicks 0 0 1200 600 5 4\n"
+    brain, provider, backend, _ = make([grid] * 5, max_turns=5)
+    result = asyncio.run(brain.run("Click all over the screen as fast as you can"))
+    assert (result.status, result.turns, result.summary) == ("done", 1, "clicked 20 times")
+    assert [e.kind for e in backend.posted].count("mouse_down") == 20
+    # More to do after the clicks: the run goes on.
+    brain, provider, _, _ = make([grid, 'press ctrl+s\ndone "saved"\n'], max_turns=5)
+    result = asyncio.run(brain.run("Click every square, then save"))
+    assert (result.status, result.turns) == ("done", 2)
+
+
+def test_a_task_never_makes_more_than_its_burst_clicks():
+    brain, provider, backend, _ = make(["clicks 100 100 150\n"] * 6, max_turns=6)
+    asyncio.run(brain.run("click the cookie until it is full"))
+    assert [e.kind for e in backend.posted].count("mouse_down") <= 400

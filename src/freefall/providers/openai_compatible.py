@@ -18,6 +18,12 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+# A question without a picture wants a few exact words back: the likeliest
+# ones, the same each time. Ollama else takes the model's own settings, and
+# Qwen's punish a word for having been used already, which is just what copying
+# the user's words does. With a picture (the turns that act) that setting stays:
+# without it a small model wrote "press return" forty times in one answer.
+OLLAMA_EXACT = {"temperature": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -79,6 +85,8 @@ class OpenAICompatibleProvider:
         p = build_payload(self.model, messages, images, max_tokens)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
+            if not images:
+                p.update(OLLAMA_EXACT)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
         return p

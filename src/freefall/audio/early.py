@@ -153,6 +153,13 @@ class EarlyTranscriber:
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
 
+    def ready(self) -> str | None:
+        """The transcript of what was said so far, once it is there and while
+        the pause it was made in lasts."""
+        if not self._valid or self._task is None or not self._task.done() or self._task.cancelled():
+            return None
+        return None if self._task.exception() is not None else (self._task.result() or None)
+
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.
 

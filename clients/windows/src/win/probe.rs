@@ -7,6 +7,10 @@ use std::ffi::c_void;
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSSessionInfoEx,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
@@ -18,6 +22,51 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::winlist::{self, RawWindow};
+
+/// Whether this Windows session is locked. While it is, whoever talks may not
+/// be its user, and messages to windows would still arrive: nothing is heard
+/// and nothing acts. Asked of Windows at most twice a second.
+pub fn locked() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, was)) = *last
+        && at.elapsed() < Duration::from_millis(500)
+    {
+        return was;
+    }
+    let now = session_locked();
+    *last = Some((Instant::now(), now));
+    now
+}
+
+fn session_locked() -> bool {
+    /// WTS_SESSIONSTATE_LOCK (wtsapi32.h); unlocked is 1, unknown is -1.
+    const LOCK: i32 = 0;
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Windows allocates the answer; it is read only when it is a whole
+    // WTSINFOEXW of level 1, and freed once.
+    unsafe {
+        let asked = WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        );
+        if asked.is_err() || buffer.is_null() {
+            return false;
+        }
+        let info = buffer.0 as *const WTSINFOEXW;
+        let locked = bytes as usize >= size_of::<WTSINFOEXW>()
+            && (*info).Level == 1
+            && (*info).Data.WTSInfoExLevel1.SessionFlags == LOCK;
+        WTSFreeMemory(buffer.0 as *mut c_void);
+        locked
+    }
+}
 
 struct Process(HANDLE);
 

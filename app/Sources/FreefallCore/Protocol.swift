@@ -30,6 +30,15 @@ public enum EventType {
     public static let liveTranscript = "live.transcript"
     public static let liveActivity = "live.activity"
     public static let axQuery = "ax.query"
+    /// Only to clients with the `speech.pause` capability, which this app
+    /// does not send: it talks at keys, so nothing guesses when speech ends.
+    public static let speechPause = "speech.pause"
+    /// Only to clients with the `speech.done` capability (not this app).
+    public static let speechDone = "speech.done"
+    /// Only to clients with the `say.later` capability (not this app).
+    public static let sayLater = "say.later"
+    /// Only to clients with the `screen.early` capability (not this app).
+    public static let screenWant = "screen.want"
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
     public static let commands = "computer.commands"
@@ -634,6 +643,34 @@ public struct NamedRoutine: Codable, Equatable, Sendable {
         self.name = name
         self.plan = plan
     }
+}
+
+/// The sentence hangs in the air: wait this much quiet for the rest.
+public struct SpeechPause: Codable, Equatable, Sendable {
+    public var wait_ms: Int
+    public init(waitMs: Int) { self.wait_ms = waitMs }
+}
+
+/// The utterance is dealt with: a task it starts was named before this.
+public struct SpeechDone: Codable, Equatable, Sendable {
+    public init() {}
+}
+
+/// A timer or a reminder: said after `after_ms`; without `text` it is forgotten.
+public struct SayLater: Codable, Equatable, Sendable {
+    public var id: String
+    public var text: String?
+    public var after_ms: Int?
+    public init(id: String, text: String? = nil, afterMs: Int? = nil) {
+        self.id = id
+        self.text = text
+        self.after_ms = afterMs
+    }
+}
+
+/// One frame now, with its client.state: the user is still talking.
+public struct ScreenWant: Codable, Equatable, Sendable {
+    public init() {}
 }
 
 public struct TaskUpdated: Codable, Equatable, Sendable {

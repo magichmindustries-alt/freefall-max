@@ -161,6 +161,36 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
         .collect()
 }
 
+/// The windows a taskbar would show, as (owning pid, hwnd), topmost first:
+/// minimized ones too, but not `front`, not `me`'s and not the shell's.
+pub fn open_windows(raws: &[RawWindow], front: isize, me: u32) -> Vec<(u32, isize)> {
+    raws.iter()
+        .filter(|w| w.visible && !w.cloaked && !w.tool && w.hwnd != front && w.pid != me)
+        .filter(|w| !is_shell_window(&w.class))
+        .map(|w| (owner(w).0, w.hwnd))
+        .collect()
+}
+
+/// `front` with the menus and drop-down lists it has open (windows of the
+/// same process above it), those first, each with its rectangle.
+pub fn front_and_menus(raws: &[RawWindow], front: isize, me: u32) -> Vec<(isize, [f64; 4])> {
+    const MOST: usize = 3;
+    let Some(at) = raws.iter().position(|w| w.hwnd == front) else {
+        return Vec::new();
+    };
+    let pid = raws[at].pid;
+    if pid == me {
+        return Vec::new();
+    }
+    raws[..at]
+        .iter()
+        .filter(|w| w.pid == pid && w.on_screen() && !w.class.starts_with("tooltips") && !is_shell_window(&w.class))
+        .take(MOST)
+        .chain([&raws[at]])
+        .map(|w| (w.hwnd, w.rect()))
+        .collect()
+}
+
 /// The target's windows to capture in Private mode, bottom first (paint
 /// order), so where two of its windows overlap the upper one wins.
 pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> Vec<(isize, [f64; 4])> {
@@ -359,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn the_front_window_is_listed_with_its_open_menus() {
+        let mut tip = raw(4, 10, [0, 0, 50, 20]);
+        tip.class = "tooltips_class32".into();
+        let mut bar = raw(5, 10, [0, 900, 1600, 948]);
+        bar.class = "Shell_TrayWnd".into();
+        let raws = [
+            bar,
+            raw(9, 77, [0, 0, 1600, 948]), // Freefall's overlay
+            tip,
+            raw(2, 10, [40, 60, 240, 460]),
+            raw(1, 10, [0, 0, 800, 600]),
+            raw(3, 10, [100, 100, 900, 700]),
+        ];
+        let list: Vec<isize> = front_and_menus(&raws, 1, 77).iter().map(|w| w.0).collect();
+        assert_eq!(list, [2, 1], "the menu first, never the windows behind");
+        assert!(front_and_menus(&raws, 9, 77).is_empty(), "never Freefall's own");
+        assert!(front_and_menus(&raws, 8, 77).is_empty(), "closed meanwhile");
+    }
+
+    #[test]
     fn filetime_joins_the_halves() {
         assert_eq!(filetime(0x0000_0001, 0x01DB_0000), 0x01DB_0000_0000_0001);
     }
@@ -394,6 +444,27 @@ mod tests {
         );
         assert!(!list[1].1.on_screen, "cloaked is not on screen");
         assert!(!list[2].1.on_screen, "minimized is not on screen");
+    }
+
+    #[test]
+    fn open_windows_are_what_a_taskbar_shows() {
+        let with = |hwnd, pid, change: &dyn Fn(&mut RawWindow)| {
+            let mut w = raw(hwnd, pid, [0, 0, 100, 100]);
+            change(&mut w);
+            w
+        };
+        let raws = [
+            raw(1, 10, [0, 0, 100, 100]),
+            with(2, 77, &|_| {}),
+            with(3, 20, &|w| w.tool = true),
+            with(4, 20, &|w| w.cloaked = true),
+            with(5, 20, &|w| w.class = SHELL_CLASSES[0].into()),
+            with(6, 20, &|w| w.iconic = true),
+            with(7, 30, &|w| w.visible = false),
+        ];
+        // Not the front one, Freefall's own, tool, cloaked, shell or hidden
+        // windows; a minimized one is open.
+        assert_eq!(open_windows(&raws, 1, 77), [(20, 6)]);
     }
 
     #[test]

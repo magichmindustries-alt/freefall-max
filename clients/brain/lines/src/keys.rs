@@ -96,6 +96,10 @@ pub const KEY_NAMES: &[&str] = &[
     "rightcontrol",
 ];
 
+/// Keys a Windows keyboard has and Quartz has no code for (`WINDOWS_KEYS` in
+/// keys.py).
+pub const WINDOWS_KEYS: &[&str] = &["lookleft", "lookright", "lookup", "lookdown", "playpause", "nexttrack", "prevtrack", "printscreen"];
+
 pub const ALIASES: &[(&str, &str)] = &[
     ("command", "cmd"),
     ("meta", "cmd"),
@@ -211,6 +215,9 @@ pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {
     if windows_keys && k == "delete" {
         return Some("forwarddelete".into());
     }
+    if windows_keys && WINDOWS_KEYS.contains(&k.as_str()) {
+        return Some(k);
+    }
     let k = ALIASES
         .iter()
         .find(|(a, _)| *a == k)
@@ -249,6 +256,8 @@ mod tests {
         assert_eq!(normalize_key(" Ctrl ", false).as_deref(), Some("control"));
         assert_eq!(normalize_key("delete", true).as_deref(), Some("forwarddelete"));
         assert_eq!(normalize_key("delete", false).as_deref(), Some("delete"));
+        assert_eq!(normalize_key("PlayPause", true).as_deref(), Some("playpause"));
+        assert_eq!(normalize_key("playpause", false), None);
         assert_eq!(normalize_key("\u{212a}", false).as_deref(), Some("k"));
         assert_eq!(parse_combo("cmd+shift+t", false).unwrap(), ["cmd", "shift", "t"]);
         assert_eq!(parse_combo("cmd++", false).unwrap(), ["cmd", "+"]);

@@ -3,6 +3,8 @@
 One command per line; a line is executed as soon as its newline arrives.
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
+    clicks X Y N        clicks X1 Y1 X2 Y2 COLS ROWS   (many fast clicks: each
+                                                        becomes its own click)
     drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     hold mouse [left|right|middle] | release mouse
@@ -217,7 +219,7 @@ class Rejected:
     index: int = 0
 
 
-Parsed = Union[Command, Rejected]
+Parsed = Union[Command, Rejected, "Look"]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
@@ -240,6 +242,10 @@ def _unquote(text: str) -> str:
             i += 1
         return "".join(out)
     return s
+
+
+# What can come after a text that was not closed.
+_NEXT_COMMAND = re.compile(r'(?:done|answer|say|type)\s+"|press\s+[a-z]|(?:click|double|clicks|scroll|move|drag)\s+\d|look$', re.I)
 
 
 def _unterminated_quote(text: str) -> bool:
@@ -278,6 +284,41 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
         if not -(2**31) <= value <= 2**31 - 1:
             return None
         out.append(round(value))
+    return out
+
+
+# `clicks` is one line for many clicks: a model writes about seven `click`
+# lines a second, and the client can click over a hundred times in one.
+MAX_CLICKS = 200  # in one line
+MAX_CLICKS_PER_TASK = 400  # by `clicks` lines, over all its turns
+CLICKS_USAGE = f"clicks needs X Y N, or X1 Y1 X2 Y2 COLS ROWS (at most {MAX_CLICKS} clicks)"
+
+
+def expand_clicks(line: str) -> list[str] | str | None:
+    """`clicks X Y N` (N clicks on one spot) or `clicks X1 Y1 X2 Y2 COLS ROWS`
+    (one in the middle of each cell of a grid over that area) as plain `click`
+    lines, so each click is checked, sent and stopped like any other. The grid
+    goes back and forth, row by row. None: not such a line; a string: why not."""
+    s = _clean(line)
+    m = re.match(r"clicks\b(.*)$", s, re.I)
+    if m is None or not re.match(r"\s*-?\d", m[1]):
+        return None
+    tokens = re.split(r"[\s,]+", m[1].strip())
+    v = _nums(tokens, len(tokens))
+    if v is None or len(v) not in (3, 6) or min(v) < 0:
+        return CLICKS_USAGE
+    if len(v) == 3:
+        x, y, n = v
+        return [f"click {x} {y}"] * n if 1 <= n <= MAX_CLICKS else CLICKS_USAGE
+    x1, y1, x2, y2, cols, rows = v
+    if cols < 1 or rows < 1 or cols * rows > MAX_CLICKS:
+        return CLICKS_USAGE
+    x1, x2, y1, y2 = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
+    out = []
+    for r in range(rows):
+        y = y1 + (2 * r + 1) * (y2 - y1) // (2 * rows)
+        row = [x1 + (2 * c + 1) * (x2 - x1) // (2 * cols) for c in range(cols)]
+        out += [f"click {x} {y}" for x in (reversed(row) if r % 2 else row)]
     return out
 
 
@@ -374,6 +415,11 @@ def parse_line(
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:
+        return None
+    if m.group(1)[0].isupper() and re.match(r"[,;!?.]\s+\S", rest):
+        # "Wait, looking at it again..." or "Scroll? No.": a sentence. Live,
+        # that "Wait," was rejected as a bad wait, which skipped the rest of
+        # the reply, done included. `done, ok` and `press .` still parse.
         return None
     # A capitalised prose sentence like "Move the mouse to..." has no numbers;
     # treat verb lines that clearly aren't commands as prose, not errors.
@@ -528,7 +574,7 @@ def parse_line(
     if verb == "wait":
         v = _nums(tokens, 1)
         if v is None:
-            return bad("wait needs MS")
+            return None if verb_word[0].isupper() else bad("wait needs MS")
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
@@ -577,10 +623,13 @@ def grid_len_to_px(value: int, size: int) -> int:
 
 
 def format_command(cmd: Command) -> str:
-    """Canonical line for a pointer command (used after a coordinate change)."""
+    """Canonical line for a pointer or type command (used after a change to
+    where it acts, or to its text)."""
     if cmd.verb in draw.ALL_DRAW_VERBS:
         return draw.format_line(cmd)
     a = cmd.args
+    if cmd.verb == "type":
+        return f"type {quote(a['text'])}"
     if cmd.verb in {"move", "double"}:
         return f"{cmd.verb} {a['x']} {a['y']}"
     if cmd.verb == "click":
@@ -626,6 +675,38 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+_NAMED_CLICK = re.compile(
+    rf"\s*((?:click|double)\s+{_NUM}[\s,]+{_NUM}(?:\s+(?:left|right|middle|x[1-3]))*)[\s:,]+(\S.*)", re.I | re.S
+)
+
+
+# `right click 198 263 "paper"`, as a small model writes it.
+_BUTTON_FIRST = re.compile(rf"^\s*(right|middle)[ _-]?click\s+({_NUM}[\s,]+{_NUM})(?=\s|$)", re.I)
+_ROLE_WORDS = re.compile(r"(?<=\S) (?:picture (?:link|button)|field|combobox|menuitem|checkbox)$")
+
+
+def split_name(line: str) -> tuple[str, str]:
+    """`click X Y "words on it"` as the plain click and those words ("" for
+    any other line). Quotes may be missing: `click 1882 11 minimize`."""
+    line = _BUTTON_FIRST.sub(r"click \2 \1", line)
+    m = _NAMED_CLICK.fullmatch(line)
+    if m is None or re.fullmatch(r"(?:left|right|middle|x\d+)", m[2].strip(), re.I):
+        return line, ""
+    name = m[2].strip()
+    # `"Studio" picture link`: the words are the quoted ones, the rest says what it is.
+    if quoted := re.match(r"[\"\u201c](.+?)[\"\u201d](?=\s|$)", name):
+        name = quoted[1]
+    name = re.sub(_ROLE_WORDS, "", name.strip("\"'\u201c\u201d"))
+    return m[1], " ".join("".join(c if c.isprintable() else " " for c in name).split())[:MAX_LABEL_CHARS]
+
+
+@dataclass
+class Look:
+    """`look`: the reply ends here, the next one wants the new screen."""
+
+    raw: str = "look"
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.
@@ -642,6 +723,9 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    clicks: int = 0  # clicks this task's `clicks` lines made (the loop carries it over)
+    named: bool = False  # clicks may name what they click (`split_name`)
+    unclosed: str = ""  # a `type "...` line whose quote has not come yet
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -656,12 +740,37 @@ class LineParser:
         out: list[Parsed] = []
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
-            out.extend(self._line(line))
+            for whole in self._closed(line):
+                out.extend(self._line(whole))
         return out
 
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        lines = self._closed(line) if line.strip() else []
+        if self.unclosed:  # cut off in the middle of a sentence it stays an error
+            text, self.unclosed = self.unclosed, ""
+            lines.append(text + '"' if re.search(r"[.!?'\u2019\u201d]$", text) else text)
+        return [p for one in lines for p in self._line(one)]
+
+    def _closed(self, line: str) -> list[str]:
+        """The small model writes a story over several lines, or forgets the
+        quote at its end: `type "One. Two.` and then `done "Written."`."""
+        said = line.strip()
+        if not self.named:
+            return [line]
+        if self.unclosed:
+            if _NEXT_COMMAND.match(said):
+                text, self.unclosed = self.unclosed, ""
+                return [re.sub(r"(?:\\n)+$", "", text) + '"', line]
+            self.unclosed += "\\n" + said
+            if len(self.unclosed) > MAX_TYPE_CHARS or said.endswith('"'):
+                text, self.unclosed = self.unclosed, ""
+                return [text]
+            return []
+        if re.match(r'type\s+"\S', said) and _unterminated_quote(said.split(None, 1)[1]):
+            self.unclosed = said
+            return []
+        return [line]
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
@@ -672,6 +781,23 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        many = expand_clicks(line)
+        if many is None:
+            return self._one(line, stripped)
+        if isinstance(many, list) and self.clicks + len(many) > MAX_CLICKS_PER_TASK:
+            many = f"at most {MAX_CLICKS_PER_TASK} clicks in one task with clicks lines"
+        if isinstance(many, str):
+            self.count += 1
+            return [Rejected(raw=_clean(line), reason=many, index=self.count - 1)]
+        self.clicks += len(many)
+        return [p for one in many for p in self._one(one, one)]
+
+    def _one(self, line: str, stripped: str) -> list[Parsed]:
+        name = ""
+        if self.named:
+            if re.fullmatch(r"look\b[^\d\"]{0,40}", stripped, re.I):
+                return [Look(stripped)]
+            line, name = split_name(line)
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
@@ -683,6 +809,8 @@ class LineParser:
             if stripped:
                 self.prose.append(stripped)
             return []
+        if name and isinstance(p, Command):
+            p.args["name"], p.source = name, stripped
         self.count += 1
         return [p]
 
@@ -709,8 +837,9 @@ def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.lower()
     # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
-    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
+    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels. A launcher's
+    # own copy with a set context (freefall-qwen3.5-4b-64k) is the same model.
     name = model.rsplit("/", 1)[-1]
-    if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
+    if re.match(r"(?:freefall-)?(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS

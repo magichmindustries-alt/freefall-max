@@ -70,6 +70,29 @@ def test_addressed_to_agent_follows_imperative_words():
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 
+def test_always_listening_hears_commands_that_start_a_sentence_and_questions():
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    for said in (
+        "Delete the file on the desktop.",
+        "Okay, save it.",
+        "Maximize this window.",
+        "Reply to Dana and say yes.",
+        "Tell me what this error means.",
+        "Make a new folder called taxes.",
+    ):
+        assert decide(q, text=said)[0].probability == 0.85, said
+    assert decide(q, text="What is the capital of France?")[0].probability == 0.6
+    assert decide(q, text="How do I change the wallpaper?")[0].probability == 0.6
+    for said in (
+        "Yeah, I think the meeting went fine yesterday, we just ran a bit long.",
+        "I'll save you a seat.",
+        "Make sure you call your mom.",
+        "We should delete that photo sometime",
+        "what a day",
+    ):
+        assert decide(q, text=said)[0].probability == 0.3, said
+
+
 def test_other_predicates_have_fixed_answers():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
@@ -105,3 +128,18 @@ def test_one_answer_per_question_in_order():
     answers = decide(*qs, text="hello")
     assert [a.name for a in answers] == ["risk", "target", "step_done"]
     assert all(a.latency_ms >= 0 for a in answers)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["copy", "paste it", "select all", "save", "redo", "jump to the bottom", "alt tab", "switch windows",
+     "show the desktop", "maximize", "close the tab", "hit enter", "backspace", "scroll to the top",
+     "draw a box around the logo", "circle the total", "underline the title", "point to the save button",
+     "erase the drawings", "clear the drawings", "write hello on my screen", "cross out the second line",
+     "get rid of the doodles"],
+)
+def test_always_listening_hears_the_voice_keyboard_chords(text):
+    # The instant chords (instant.py) are short: each must count as said to
+    # the computer, or saying it does nothing.
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text)[0].probability == 0.85, text

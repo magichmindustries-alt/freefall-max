@@ -79,6 +79,10 @@ const NAMED: &[(&str, u16)] = &[
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
+    ("nexttrack", 0xB0),
+    ("prevtrack", 0xB1),
+    ("playpause", 0xB3),
+    ("printscreen", 0x2C),
 ];
 
 const EXTENDED: &[&str] = &[
@@ -99,6 +103,10 @@ const EXTENDED: &[&str] = &[
     "mute",
     "volumedown",
     "volumeup",
+    "nexttrack",
+    "prevtrack",
+    "playpause",
+    "printscreen",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +116,18 @@ pub enum Vk {
     /// (VkKeyScanExW). The real backend resolves it and must refuse a key
     /// that would need extra modifiers.
     NeedsLayout(char),
+}
+
+/// The mouse counts of one "lookleft" and its like: 15 degrees at
+/// Minecraft's default sensitivity.
+pub fn look(key: &str) -> Option<(i32, i32)> {
+    match key {
+        "lookleft" => Some((-100, 0)),
+        "lookright" => Some((100, 0)),
+        "lookup" => Some((0, -100)),
+        "lookdown" => Some((0, 100)),
+        _ => None,
+    }
 }
 
 pub fn virtual_key(key: &str) -> Result<Vk, String> {
@@ -129,8 +149,9 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
 }
 
 /// The virtual keys of [`EXTENDED`], for messages built from a code.
-pub const EXTENDED_VKS: [u16; 16] = [
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
+pub const EXTENDED_VKS: [u16; 20] = [
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1,
+    0xB3,
 ];
 
 pub fn is_extended(key: &str) -> bool {
@@ -216,6 +237,103 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
         }
     }
     (out, gap)
+}
+
+pub use freefall_client_core::plan::{BURST, MouseSpeed};
+
+/// The pause between two steps of a glide (about 100 steps a second).
+pub const GLIDE_STEP_MS: u64 = 10;
+
+/// What a sleep in a paced batch is: a plain wait from the plan, a pause
+/// between typed characters, or a step of a pointer glide. Typing and glide
+/// pauses are where drive mode checks for a stop or a takeover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    No,
+    Typing,
+    Glide,
+}
+
+/// Each pointer move becomes a glide from where the pointer is (`from`, then
+/// each move's end): eased steps with a [`GLIDE_STEP_MS`] pause between them,
+/// ending exactly on the planned point. Moves under 3 px, and every move at
+/// `Instant`, stay one jump. Typed text is then paced as [`pace_typing`] does.
+pub fn pace(events: &[PlannedEvent], from: (f64, f64), speed: MouseSpeed) -> (Vec<PlannedEvent>, Vec<Gap>) {
+    let mut glided = Vec::with_capacity(events.len());
+    let mut kinds = Vec::with_capacity(events.len());
+    let mut at = from;
+    for e in events {
+        if let PlannedEvent::MouseMove { x, y } = *e {
+            let dist = ((x - at.0).powi(2) + (y - at.1).powi(2)).sqrt();
+            let total = speed.glide_ms() as f64 * (dist / 800.0).clamp(1.0 / 3.0, 1.0);
+            let steps = (total / GLIDE_STEP_MS as f64).round() as usize;
+            if dist >= 3.0 && steps >= 2 {
+                for i in 1..steps {
+                    let t = i as f64 / steps as f64;
+                    let s = t * t * (3.0 - 2.0 * t); // smoothstep: ease in and out
+                    glided.push(PlannedEvent::MouseMove {
+                        x: at.0 + (x - at.0) * s,
+                        y: at.1 + (y - at.1) * s,
+                    });
+                    kinds.push(Gap::No);
+                    glided.push(PlannedEvent::Sleep { ms: GLIDE_STEP_MS });
+                    kinds.push(Gap::Glide);
+                }
+            }
+            at = (x, y);
+        }
+        glided.push(e.clone());
+        kinds.push(Gap::No);
+    }
+    // Then one character per call for typed text, keeping the glide marks.
+    let mut out = Vec::with_capacity(glided.len());
+    let mut gaps = Vec::with_capacity(glided.len());
+    for (e, kind) in glided.iter().zip(kinds) {
+        if matches!(e, PlannedEvent::Unicode { .. }) {
+            let (typed, typing_gaps) = pace_typing(std::slice::from_ref(e));
+            out.extend(typed);
+            gaps.extend(typing_gaps.into_iter().map(|g| if g { Gap::Typing } else { Gap::No }));
+        } else {
+            out.push(e.clone());
+            gaps.push(kind);
+        }
+    }
+    (out, gaps)
+}
+
+/// The speed for one batch: the first click of a burst glides, so you see
+/// where the pointer goes; clicks that follow within [`BURST`] jump, so a
+/// burst runs as fast as its lines arrive (well over 100 a second). A drag,
+/// or a move with a button held, always glides: apps need the way there.
+pub fn burst_speed(
+    events: &[PlannedEvent],
+    holding: bool,
+    since_last: Option<std::time::Duration>,
+    speed: MouseSpeed,
+) -> MouseSpeed {
+    let moves = events
+        .iter()
+        .filter(|e| matches!(e, PlannedEvent::MouseMove { .. }))
+        .count();
+    let clicks = events.iter().any(|e| matches!(e, PlannedEvent::MouseDown { .. }));
+    if moves == 1 && clicks && !holding && since_last.is_some_and(|d| d < BURST) {
+        MouseSpeed::Instant
+    } else {
+        speed
+    }
+}
+
+/// Between two steps of a glide: Ok while the user has not touched anything
+/// since the batch began. `start` and `now` are (presses, pointer moves) as
+/// the hooks count them; `u64::MAX` means the hooks are lost.
+pub fn glide_check(start: (u64, u64), now: (u64, u64)) -> Result<(), String> {
+    if now.0 == u64::MAX || now.1 == u64::MAX {
+        return Err("interrupted: the input hooks are lost".into());
+    }
+    if now != start {
+        return Err("interrupted: you moved the mouse or pressed a key".into());
+    }
+    Ok(())
 }
 
 /// What drive mode checks before each typed character after the first
@@ -381,8 +499,27 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps) = pace_typing(events);
-    let events = &paced[..];
+    let (paced, gaps) = pace(events, (0.0, 0.0), MouseSpeed::Instant);
+    drive_paced(&paced, &gaps, screen, layout, held, send, sleep, &mut |ms, _, held| {
+        pause(ms, held)
+    })
+}
+
+/// [`drive`] for a batch already paced by [`pace`]: every typing or glide
+/// pause goes through `pause`, with its kind, so a stop or a takeover lands
+/// within one step of a glide as well as one typed character.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_paced(
+    events: &[PlannedEvent],
+    gaps: &[Gap],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, Gap, &Held) -> Result<(), String>,
+) -> Result<(), String> {
+    assert_eq!(events.len(), gaps.len(), "one gap kind per paced event");
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
@@ -390,9 +527,9 @@ pub fn drive(
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
-            if !gaps[i] {
+            if gaps[i] == Gap::No {
                 sleep(ms);
-            } else if let Err(e) = pause(ms, held) {
+            } else if let Err(e) = pause(ms, gaps[i], held) {
                 let release = release_records(held, screen, layout);
                 held.clear();
                 if !release.is_empty() {
@@ -594,6 +731,18 @@ pub fn records_with(
                             flags,
                         });
                     }
+                }
+            }
+            // Turning a game's view: the mouse moves by itself, not to a
+            // place. A game reading raw input follows nothing else.
+            PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } if look(key).is_some() => {
+                if let (PlannedEvent::KeyDown { .. }, Some((dx, dy))) = (e, look(key)) {
+                    out.push(Record::Mouse {
+                        dx,
+                        dy,
+                        data: 0,
+                        flags: MOUSEEVENTF_MOVE,
+                    });
                 }
             }
             PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
@@ -1446,5 +1595,143 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    #[test]
+    fn a_glide_stops_on_any_user_input() {
+        assert_eq!(glide_check((3, 9), (3, 9)), Ok(()));
+        assert!(glide_check((3, 9), (3, 10)).unwrap_err().contains("moved the mouse"));
+        assert!(glide_check((3, 9), (4, 9)).is_err());
+        assert!(
+            glide_check((3, 9), (u64::MAX, 9))
+                .unwrap_err()
+                .contains("hooks are lost")
+        );
+    }
+
+    #[test]
+    fn mouse_speed_parses_its_names() {
+        for m in MouseSpeed::ALL {
+            assert_eq!(MouseSpeed::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(MouseSpeed::parse(" Fast "), Some(MouseSpeed::Fast));
+        assert_eq!(MouseSpeed::parse("warp"), None);
+        assert_eq!(MouseSpeed::default(), MouseSpeed::Fast);
+    }
+
+    #[test]
+    fn a_glide_eases_to_the_exact_point_and_marks_its_pauses() {
+        let mv = |x: f64, y: f64| PlannedEvent::MouseMove { x, y };
+        let click = [
+            mv(800.0, 0.0),
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (out, gaps) = pace(&click, (0.0, 0.0), MouseSpeed::Normal);
+        assert_eq!(out.len(), gaps.len());
+        // 300 ms at 10 ms a step: 29 steps on the way, each with a pause.
+        let pauses = gaps.iter().filter(|g| **g == Gap::Glide).count();
+        assert_eq!(pauses, 29);
+        assert_eq!(out[out.len() - 3], mv(800.0, 0.0), "it ends on the planned point");
+        assert!(matches!(out[out.len() - 2], PlannedEvent::MouseDown { .. }));
+        let xs: Vec<f64> = out
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::MouseMove { x, .. } => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert!(xs.windows(2).all(|w| w[1] >= w[0]), "always toward the point");
+        assert!(xs[1] - xs[0] < xs[15] - xs[14], "slow at the start (eased)");
+        // A second move starts from where the first ended.
+        let (two, _) = pace(&[mv(800.0, 0.0), mv(810.0, 0.0)], (0.0, 0.0), MouseSpeed::Fast);
+        assert!(two.iter().all(|e| match e {
+            PlannedEvent::MouseMove { x, .. } => *x <= 810.0,
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn instant_and_tiny_moves_jump_and_typing_keeps_its_pauses() {
+        let mv = PlannedEvent::MouseMove { x: 500.0, y: 500.0 };
+        let (out, gaps) = pace(std::slice::from_ref(&mv), (0.0, 0.0), MouseSpeed::Instant);
+        assert_eq!((out, gaps), (vec![mv.clone()], vec![Gap::No]));
+        let (out, _) = pace(std::slice::from_ref(&mv), (499.0, 499.0), MouseSpeed::Slow);
+        assert_eq!(out, vec![mv], "under 3 px: one jump");
+        let typed = [PlannedEvent::Unicode { text: "ab".into() }];
+        let (out, gaps) = pace(&typed, (0.0, 0.0), MouseSpeed::Slow);
+        assert_eq!(gaps, vec![Gap::No, Gap::Typing, Gap::No]);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn a_burst_of_clicks_jumps_and_everything_else_glides() {
+        let at = |ms| Some(std::time::Duration::from_millis(ms));
+        let mv = PlannedEvent::MouseMove { x: 800.0, y: 0.0 };
+        let (down, up) = (
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        );
+        let click = [mv.clone(), down.clone(), up.clone()];
+        let speed = |e: &[PlannedEvent], held, since| burst_speed(e, held, since, MouseSpeed::Fast);
+        assert_eq!(speed(&click, false, None), MouseSpeed::Fast, "the first click glides");
+        assert_eq!(speed(&click, false, at(10)), MouseSpeed::Instant, "the next one jumps");
+        assert_eq!(
+            speed(&click, false, at(4_000)),
+            MouseSpeed::Fast,
+            "a click on a later turn glides"
+        );
+        assert_eq!(
+            speed(&click, true, at(10)),
+            MouseSpeed::Fast,
+            "never with a button or key held"
+        );
+        let drag = [mv.clone(), down, mv.clone(), up];
+        assert_eq!(
+            speed(&drag, false, at(10)),
+            MouseSpeed::Fast,
+            "a drag needs the way there"
+        );
+        assert_eq!(
+            speed(&[mv], false, at(10)),
+            MouseSpeed::Fast,
+            "a move shows where it goes"
+        );
+    }
+
+    #[test]
+    fn a_stop_during_a_glide_lets_go_and_sends_nothing_more() {
+        let events = [
+            PlannedEvent::MouseMove { x: 800.0, y: 0.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+        ];
+        let (paced, gaps) = pace(&events, (0.0, 0.0), MouseSpeed::Slow);
+        let mut held = Held::default();
+        let mut sent = 0;
+        let mut pauses = 0;
+        let r = drive_paced(
+            &paced,
+            &gaps,
+            SCREEN,
+            &|_| None,
+            &mut held,
+            &mut |recs| {
+                sent += recs.len();
+                recs.len()
+            },
+            &mut |_| {},
+            &mut |_, kind, _| {
+                assert_eq!(kind, Gap::Glide);
+                pauses += 1;
+                if pauses == 5 {
+                    Err("interrupted: the user moved the mouse".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(r, Err("interrupted: the user moved the mouse".into()));
+        assert_eq!(sent, 5, "five steps went out, then nothing: no click");
+        assert!(held.is_empty());
     }
 }

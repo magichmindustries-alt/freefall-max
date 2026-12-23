@@ -95,6 +95,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "confirm_for",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -207,6 +208,10 @@ class Config:
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
+    # Earlier pictures of the screen the planner sees with the newest one
+    # (small, from the last few seconds, only when the screen changed), so it
+    # sees what its last action did. 0: the newest screenshot only.
+    earlier_frames: int = 0
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
 
@@ -225,6 +230,12 @@ class Config:
     # that started this brain can turn it off per session (session.create
     # `confirmations: false`); other clients can only turn it on.
     confirmations: bool = True
+    # What still asks when `confirmations` is on: "all" (every rule of the
+    # gate), or "email": only sending an email, paying and deleting for good,
+    # read by the client from what is really under the click. Deny rules
+    # still apply. The user's own choice: only the user config or
+    # FREEFALL_CONFIRM_FOR sets it, never ./freefall.toml.
+    confirm_for: str = "all"
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a
@@ -604,6 +615,10 @@ def load_config(
             "max_turns must be 0 (the mode's default) or more "
             "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
         )
+    if not 0 <= cfg.earlier_frames <= 4:
+        raise ConfigError("earlier_frames must be 0 to 4 (check FREEFALL_EARLIER_FRAMES or the config file)")
+    if cfg.confirm_for not in ("all", "email"):
+        raise ConfigError('confirm_for must be "all" or "email" (check FREEFALL_CONFIRM_FOR or the config file)')
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
     early = str(cfg.stt_early or "auto").strip().lower()

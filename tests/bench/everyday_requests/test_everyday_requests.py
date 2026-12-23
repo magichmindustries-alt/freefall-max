@@ -115,12 +115,14 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
                 nonlocal state
                 while s.job is None:
                     await asyncio.sleep(0.01)
+                over = False
                 while True:
                     try:
                         raw = await asyncio.wait_for(ws.recv(), 0.05)
                     except TimeoutError:
-                        if s.job.done():
+                        if over:
                             return
+                        over = s.job.done()  # its last event may still be on the way
                         continue
                     if isinstance(raw, bytes):
                         continue

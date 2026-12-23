@@ -196,3 +196,25 @@ def test_the_apps_esc_twice_stops_a_drive_task_with_the_default_turns():
 
     stopped, clicks = asyncio.run(run())
     assert stopped and clicks < DRIVE_MAX_TURNS
+
+
+def test_the_windows_agent_has_a_mouse_and_a_keyboard_and_nothing_else():
+    for app_client in (True, False):
+        prompt = system_prompt(platform="windows", app_client=app_client, draw=True)
+        assert "You have a mouse and a keyboard and nothing else" in prompt
+        assert 'open "' not in prompt, "no open command"
+        assert "Never open a terminal" in prompt
+
+
+def test_open_on_windows_is_refused_and_the_run_goes_on(monkeypatch):
+    from brain_host import as_brain_host
+    from test_brain import make
+
+    as_brain_host(monkeypatch, "windows")
+    brain, provider, _, _ = make(
+        ['open "Notepad"\ntype "hi"\n', 'click 10 10\ndone "ok"\n'], platform="windows", app_client=True
+    )
+    result = asyncio.run(brain.run("open Notepad"))
+    assert result.status == "done"
+    assert [t.extra["verdict"] for t in result.timings][:2] == ["deny", "deny"], "nor the line after it"
+    assert "there is no open command" in provider.calls[1]["messages"][1].content

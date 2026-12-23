@@ -132,6 +132,9 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Ask the user: the session shows the request (`show::Shown::Confirm`)
+    /// and the app answers with `Client::answer_confirm`.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

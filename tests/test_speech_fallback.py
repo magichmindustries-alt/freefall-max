@@ -221,3 +221,47 @@ def test_typed_text_is_unchanged_by_the_spoken_path():
 def test_a_bad_spoken_flag_is_refused(data):
     with pytest.raises(ValueError):
         _receive(data)
+
+
+def _hands_free(monkeypatch, heard, decider):
+    _route(monkeypatch, _Says(heard))
+    monkeypatch.setattr(session_mod, "get_decider", lambda spec, cfg: decider)
+    said = []
+
+    async def run():
+        s = Session(Config(stt="openai:gpt-4o-mini-transcribe"))
+        s.capabilities = {"hands_free"}
+        events = []
+
+        async def emit(kind, **data):
+            events.append((kind, data))
+
+        async def start(text, user=False):
+            said.append(text)
+
+        s.emit = emit
+        s.start = start
+        await s.listen(VOICED)
+        await s.close()
+        return events
+
+    return said, asyncio.run(run())
+
+
+def test_an_always_listening_app_starts_only_what_was_said_to_freefall(monkeypatch):
+    from freefall.decide.local import LocalDecider
+
+    said, events = _hands_free(monkeypatch, "open notepad and type a haiku", LocalDecider())
+    assert said == ["open notepad and type a haiku"] and events == []
+    said, events = _hands_free(monkeypatch, "yeah I think the meeting went fine", LocalDecider())
+    assert said == []
+    assert events[0][0] == "error" and events[0][1]["code"] == "not_addressed"
+
+
+def test_hands_free_starts_nothing_when_the_decider_cannot_tell(monkeypatch):
+    class Broken:
+        async def decide(self, questions, **kw):
+            raise TimeoutError
+
+    said, events = _hands_free(monkeypatch, "the blue one, maybe", Broken())
+    assert said == [] and events[0][1]["code"] == "not_addressed"

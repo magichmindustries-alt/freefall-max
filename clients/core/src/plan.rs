@@ -27,6 +27,17 @@ impl Mapping {
             self.region[1] + (py as f64 + 0.5) * sy,
         ))
     }
+
+    /// The frame pixel that shows a global point; None outside the frame.
+    pub fn to_frame(&self, (x, y): (f64, f64)) -> Option<[f64; 2]> {
+        let at = [
+            ((x - self.region[0]) * self.frame[0] as f64 / self.region[2]).floor(),
+            ((y - self.region[1]) * self.frame[1] as f64 / self.region[3]).floor(),
+        ];
+        (0..2)
+            .all(|i| at[i] >= 0.0 && at[i] < self.frame[i] as f64)
+            .then_some(at)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +93,56 @@ impl fmt::Display for PlannedEvent {
         }
     }
 }
+
+/// How fast the real pointer travels to each point in drive mode. `Instant`
+/// jumps (the old behavior); the others glide there in small steps, so you
+/// can follow where the model is going and take over on the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseSpeed {
+    Slow,
+    Normal,
+    #[default]
+    Fast,
+    Instant,
+}
+
+impl MouseSpeed {
+    pub const ALL: [MouseSpeed; 4] = [
+        MouseSpeed::Slow,
+        MouseSpeed::Normal,
+        MouseSpeed::Fast,
+        MouseSpeed::Instant,
+    ];
+
+    pub fn parse(s: &str) -> Option<MouseSpeed> {
+        MouseSpeed::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s.trim().to_ascii_lowercase())
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MouseSpeed::Slow => "slow",
+            MouseSpeed::Normal => "normal",
+            MouseSpeed::Fast => "fast",
+            MouseSpeed::Instant => "instant",
+        }
+    }
+
+    /// How long a long move (800 px or more) takes; shorter moves take less,
+    /// down to a third of it.
+    pub fn glide_ms(self) -> u64 {
+        match self {
+            MouseSpeed::Slow => 700,
+            MouseSpeed::Normal => 300,
+            MouseSpeed::Fast => 60,
+            MouseSpeed::Instant => 0,
+        }
+    }
+}
+
+/// A click this soon after the one before it is part of a burst.
+pub const BURST: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// What the agent holds down after the events it posted (drive mode): keys
 /// pressed and not released (`hold control`), and mouse buttons. Input

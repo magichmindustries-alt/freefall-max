@@ -103,6 +103,9 @@ KEY_CODES: dict[str, int] = {
     "rightcontrol": 62,
 }
 
+# Keys a Windows keyboard has and Quartz has no code for.
+WINDOWS_KEYS = frozenset({"lookleft", "lookright", "lookup", "lookdown", "playpause", "nexttrack", "prevtrack", "printscreen"})
+
 ALIASES: dict[str, str] = {
     "command": "cmd",
     "meta": "cmd",
@@ -175,6 +178,8 @@ def normalize_key(name: str) -> str | None:
     # the literal Delete key is forward delete, while Backspace remains 0x08.
     if sys.platform == "win32" and k == "delete":
         return "forwarddelete"
+    if sys.platform == "win32" and k in WINDOWS_KEYS:
+        return k
     k = ALIASES.get(k, k)
     return k if k in KEY_CODES else None
 

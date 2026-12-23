@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Front, Input, Place, Seen, Under};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -21,6 +21,7 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    pub pauses: Rc<RefCell<u32>>,
 }
 
 impl FakeCapture {
@@ -36,6 +37,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            pauses: Rc::new(RefCell::new(0)),
         }
     }
 }
@@ -61,6 +63,9 @@ impl Capture for FakeCapture {
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.clone()
     }
+    fn pause(&mut self) {
+        *self.pauses.borrow_mut() += 1;
+    }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
         // The fixture stands in for whatever the plan allows; Private-mode
@@ -80,9 +85,42 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// What `front` reports; None (the default) sends no client.state.
+    pub front: Rc<RefCell<Option<Front>>>,
+    /// What `at` names everywhere; None (the default): it cannot tell.
+    pub under: Rc<RefCell<Option<Under>>>,
+    /// The points `at` was asked about (None: the focus), and the words.
+    pub asked: Rc<RefCell<Vec<Asked>>>,
+    /// What `seen` lists; None (the default): it cannot tell.
+    pub seen: Rc<RefCell<Option<Vec<Seen>>>>,
+    /// What `find` answers; None (the default): it cannot tell.
+    pub found: Rc<RefCell<Option<Vec<Place>>>>,
+    pub text: Rc<RefCell<Option<String>>>,
 }
 
+/// One question to `Accessibility::at`.
+pub type Asked = (Option<(f64, f64)>, Option<String>);
+
 impl Accessibility for FakeAccessibility {
+    fn at(&mut self, point: Option<(f64, f64)>, words: Option<&str>) -> Option<Under> {
+        self.asked.borrow_mut().push((point, words.map(str::to_string)));
+        self.under.borrow().clone()
+    }
+    fn seen(&mut self) -> Option<Vec<Seen>> {
+        self.seen.borrow().clone()
+    }
+    fn can_list_front(&self) -> bool {
+        self.seen.borrow().is_some()
+    }
+    fn find(&mut self, _words: &str) -> Option<Vec<Place>> {
+        self.found.borrow().clone()
+    }
+    fn text(&mut self) -> Option<String> {
+        self.text.borrow().clone()
+    }
+    fn front(&mut self) -> Option<Front> {
+        self.front.borrow().clone()
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         Ok(self.tree.borrow().clone())
@@ -108,9 +146,14 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// It has a mouse and a keyboard of its own.
+    pub own: Rc<RefCell<bool>>,
 }
 
 impl Input for FakeInput {
+    fn own(&self) -> bool {
+        *self.own.borrow()
+    }
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -177,6 +220,7 @@ impl ProcessProbe for FakeProbe {
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
+    pub pauses: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -185,6 +229,13 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub front: Rc<RefCell<Option<Front>>>,
+    pub under: Rc<RefCell<Option<Under>>>,
+    pub asked: Rc<RefCell<Vec<Asked>>>,
+    pub seen: Rc<RefCell<Option<Vec<Seen>>>>,
+    pub found: Rc<RefCell<Option<Vec<Place>>>>,
+    pub text: Rc<RefCell<Option<String>>>,
+    pub own: Rc<RefCell<bool>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -205,6 +256,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        pauses: capture.pauses.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
@@ -213,6 +265,13 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        front: ax.front.clone(),
+        under: ax.under.clone(),
+        asked: ax.asked.clone(),
+        seen: ax.seen.clone(),
+        found: ax.found.clone(),
+        text: ax.text.clone(),
+        own: input.own.clone(),
     };
     (
         Backends {

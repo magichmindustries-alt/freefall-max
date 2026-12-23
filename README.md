@@ -459,6 +459,7 @@ Details for other products as of December 2026.
 
 ```
 move X Y            click X Y [left|right|middle] [xN]     double X Y
+clicks X Y N        clicks X1 Y1 X2 Y2 COLS ROWS            (many fast clicks: one spot, or a grid)
 drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
 press KEY[+KEY]     hold KEY | release KEY                  wait MS
 hold mouse [left|right|middle] | release mouse
@@ -486,6 +487,14 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | open example.com, open github.com/trending | The Mac app adds `https://` to a bare domain with a real top-level domain and opens it in the default browser. One spoken full stop is dropped ("Open Amazon.com."); an app name such as "Open Notes." still opens the app. Private mode requires the shared browser. |
 | open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
+| copy, paste, cut, select all, save, undo, redo | `press cmd+c` ... (`control` on Windows and Linux; redo is `cmd+shift+z` or `control+y`) |
+| scroll to the top, go to the bottom of the page | `press cmd+up` / `cmd+down` (`control+home` / `control+end` off macOS) |
+| switch windows, last window | `press cmd+tab` (`alt+tab` off macOS) |
+| close the tab, reopen the closed tab | `press cmd+w`, `press cmd+shift+t`, in a known browser only |
+| show the desktop, maximize | `press win+d`, `press win+up`, Windows only |
+| hit enter | as `press return` |
+| clear the drawings, erase the marks | `clear`: removes what the model drew on the screen |
+| start dictation ... stop dictation | everything said in between is typed where the cursor is (no model, and no check that it was said to Freefall); "new line", "new paragraph" and "scratch that" are keys. "stop" ends it too. |
 
 On macOS, `open` can use an app's localized display name even when the Mac uses a different language. After trying filenames and running apps, Freefall checks names and bundle identifiers in the usual Applications folders. A translated name never wins over another app's filename, bundle identifier or Info.plist name. If several installed apps match at the same level, nothing opens: use the exact filename or the bundle identifier. In Private mode, `open` still opens only the shared app, whichever of its names you use.
 

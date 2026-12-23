@@ -609,3 +609,27 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+@pytest.mark.parametrize(
+    "said, link",
+    [
+        ("Open Wikipedia.org in my browser.", "https://Wikipedia.org"),
+        ("Open wikipedia dot org in my browser.", "https://wikipedia.org"),
+        ("go to example.com", "https://example.com"),
+        ("Visit bbc.co.uk.", "https://bbc.co.uk"),
+        ("pull up github.com", "https://github.com"),
+        ("open youtube.com in Chrome", "https://youtube.com"),
+    ],
+)
+def test_a_web_address_opens_in_the_browser_without_the_model(said, link):
+    intent = instant.match(said, platform="windows")
+    assert intent is not None and (intent.kind, intent.text) == ("open", link)
+
+
+@pytest.mark.parametrize(
+    "said", ["go to settings", "open my email in the browser", "go to mailto:a@b.com", "visit grandma"]
+)
+def test_only_open_takes_names_and_a_named_browser_takes_only_addresses(said):
+    intent = instant.match(said, platform="windows")
+    assert intent is None or intent.kind != "open"

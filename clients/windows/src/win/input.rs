@@ -6,7 +6,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -35,7 +35,29 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// How fast the real pointer glides to each point in drive mode.
+    speed: keys::MouseSpeed,
+    /// When the last batch that moved the pointer went out (`burst_speed`).
+    last_pointer: Option<Instant>,
+    /// The real keyboard and mouse of [`super::own::OwnInput`]: what the user
+    /// does with theirs meanwhile stops nothing, only Escape does.
+    for_agent: bool,
 }
+
+/// The last input event Windows saw is then this process's: it may bring a
+/// window to the front. Moves and presses nothing.
+pub(super) fn empty_input() {
+    let _ = send(&[Record::Mouse {
+        dx: 0,
+        dy: 0,
+        data: 0,
+        flags: 0,
+    }]);
+}
+
+/// The user holds Shift, Ctrl, Alt or Win for a moment while they type: wait
+/// for it rather than fail the line.
+const MODIFIER_WAIT: Duration = Duration::from_millis(700);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
@@ -165,7 +187,12 @@ fn input(r: &Record) -> Option<INPUT> {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
+                    // Games read the scan code, not the virtual key.
+                    wScan: match (vk, scan) {
+                        // SAFETY: a pure lookup.
+                        (1.., 0) => unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 },
+                        _ => scan,
+                    },
                     dwFlags: KEYBD_EVENT_FLAGS(flags),
                     time: 0,
                     dwExtraInfo: EXTRA_INFO,
@@ -210,12 +237,50 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 }
 
 impl WinInput {
-    fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+    pub fn with_speed(speed: keys::MouseSpeed) -> Self {
+        WinInput {
+            speed,
+            ..WinInput::default()
+        }
+    }
+
+    pub fn for_agent(speed: keys::MouseSpeed) -> Self {
+        WinInput {
+            for_agent: true,
+            ..WinInput::with_speed(speed)
+        }
+    }
+
+    /// Mouse events in one SendInput call: nothing of the user's comes in between.
+    pub(super) fn at_once(&mut self, events: &[PlannedEvent]) -> Result<(), String> {
+        let (screen, layout) = screen_and_layout();
+        keys::drive_paced(
+            events,
+            &vec![keys::Gap::No; events.len()],
+            screen,
+            &layout_fn(layout),
+            &mut self.held,
+            &mut send,
+            &mut |_| {},
+            &mut |_, _, _| Ok(()),
+        )
+    }
+
+    /// The user holds Shift or Ctrl (they are typing): a click now would be a
+    /// Ctrl+click. Wait a moment for them to let go.
+    pub(super) fn wait_for_the_keys(&self) -> Result<(), String> {
+        let agent_holds = keys::held_vks(&self.held);
         // SAFETY: GetAsyncKeyState only reads key state.
-        keys::modifier_guard(
-            &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
-            &keys::held_vks(&self.held),
-        )?;
+        let guard = || keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &agent_holds);
+        let give_up = Instant::now() + MODIFIER_WAIT;
+        while self.for_agent && guard().is_err() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        guard()
+    }
+
+    fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.wait_for_the_keys()?;
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
@@ -249,7 +314,11 @@ impl WinInput {
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, a held modifier or another window in
         // front stops the line within one pause.
-        let user_input = monitor::user_input_count;
+        let user_input = if self.for_agent {
+            monitor::escape_count
+        } else {
+            monitor::user_input_count
+        };
         // SAFETY: GetAsyncKeyState only reads key state.
         let modifiers =
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
@@ -257,19 +326,39 @@ impl WinInput {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
-        let driven = keys::drive(
-            events,
+        // A glide starts where the pointer is; any key, click, scroll or
+        // pointer move by the user on the way takes over at the next step.
+        let mut cursor = POINT::default();
+        // SAFETY: a plain read.
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let holding = !self.held.is_empty();
+        let since_last = self.last_pointer.map(|t| t.elapsed());
+        let speed = keys::burst_speed(events, holding, since_last, self.speed);
+        let (paced, gaps) = keys::pace(events, (cursor.x as f64, cursor.y as f64), speed);
+        let moves = || if self.for_agent { 0 } else { monitor::user_move_count() };
+        let (input_at_start, moves_at_start) = (user_input(), moves());
+        let driven = keys::drive_paced(
+            &paced,
+            &gaps,
             screen,
             &layout_fn(layout),
             &mut self.held,
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-            &mut |ms, held| {
+            &mut |ms, gap, held| {
                 std::thread::sleep(Duration::from_millis(ms));
-                watch.check(held)
+                match gap {
+                    keys::Gap::Glide => keys::glide_check((input_at_start, moves_at_start), (user_input(), moves())),
+                    _ => watch.check(held),
+                }
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        if events.iter().any(|e| matches!(e, PlannedEvent::MouseMove { .. })) {
+            self.last_pointer = Some(Instant::now());
+        }
         driven?;
         Ok("hid-events")
     }

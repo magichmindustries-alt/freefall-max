@@ -27,6 +27,26 @@ pub mod control {
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const WINDOW: i32 = 50032;
+    /// What `listed` may list: the types one search asks for.
+    pub const LISTED: [i32; 17] = [
+        BUTTON,
+        CHECK_BOX,
+        COMBO_BOX,
+        EDIT,
+        HYPERLINK,
+        IMAGE,
+        LIST_ITEM,
+        MENU_ITEM,
+        RADIO_BUTTON,
+        SLIDER,
+        SPINNER,
+        TAB_ITEM,
+        TEXT,
+        TREE_ITEM,
+        DATA_ITEM,
+        DOCUMENT,
+        SPLIT_BUTTON,
+    ];
 }
 
 pub fn role(control_type: i32) -> &'static str {
@@ -39,7 +59,10 @@ pub fn role(control_type: i32) -> &'static str {
         TAB_ITEM => "tab",
         MENU_ITEM => "menuitem",
         DATA_ITEM => "cell",
-        LIST_ITEM | TREE_ITEM => "row",
+        LIST_ITEM => "row",
+        // The folders at the side of File Explorer: Delete there would throw
+        // the whole folder out, so the brain has to tell them from files.
+        TREE_ITEM => "treeitem",
         CHECK_BOX => "checkbox",
         RADIO_BUTTON => "radio",
         COMBO_BOX => "combobox",
@@ -197,6 +220,154 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
     ]
 }
 
+/// Words as a reader compares them: lower case, letters and digits, one space
+/// between.
+fn plain(s: &str) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Words a button starts with when pressing it does something for good. A
+/// name that only ends in the words read on the target must not start with
+/// one of these: "Subscribe to Studio Kwix" is not what "Studio Kwix" names.
+const DOES: [&str; 22] = [
+    "subscribe",
+    "unsubscribe",
+    "follow",
+    "unfollow",
+    "like",
+    "dislike",
+    "share",
+    "save",
+    "add",
+    "remove",
+    "delete",
+    "buy",
+    "order",
+    "pay",
+    "send",
+    "reply",
+    "report",
+    "block",
+    "hide",
+    "close",
+    "download",
+    "post",
+];
+
+/// How well an element's name carries the words read on it: 0 they are all of
+/// it, 1 it starts with them, 2 it has them inside and they are at least half
+/// of it; None: it does not.
+pub fn carries(name: &str, words: &str) -> Option<u8> {
+    let (name, words) = (plain(name), plain(words));
+    if name.is_empty() || words.is_empty() {
+        return None;
+    }
+    if name == words {
+        Some(0)
+    } else if name.starts_with(&format!("{words} ")) {
+        Some(1)
+    } else if format!(" {name} ").contains(&format!(" {words} "))
+        && words.len() * 2 >= name.len()
+        && !DOES.contains(&name.split(' ').next().unwrap_or_default())
+    {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The part of `words` to search names for: without the dots of a title cut
+/// short on screen, and not so long that one misread word loses it.
+pub fn search_words(words: &str) -> String {
+    let words = words.trim().trim_end_matches(['.', '\u{2026}', ' ']);
+    let mut out = String::new();
+    for w in words.split_whitespace() {
+        if !out.is_empty() && out.chars().count() + 1 + w.chars().count() > 32 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// Browsers: what their "document" holds is a page, not text to write in.
+const BROWSERS: [&str; 8] = [
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "iexplore",
+];
+
+/// Whether what stands between these two letters is a word of its own: "cat"
+/// in "the cat sat", not in "category".
+pub fn whole_word(before: Option<char>, after: Option<char>) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    !word(before) && !word(after)
+}
+
+/// How an element of the front window is listed (`Accessibility::seen`): its
+/// role, or None when nobody presses it or types in it. Pictures with a name
+/// are listed (a logo is often one), and short texts with a number in them
+/// (the count between a minus and a plus button). A document is one only
+/// where it is written in.
+pub fn listed(control_type: i32, name: &str, app: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let role = role(control_type);
+    match role {
+        "group" | "window" => None,
+        "text" => (name.len() <= 8 && name.chars().any(|c| c.is_ascii_digit())).then_some(role),
+        "document" => (!BROWSERS.contains(&app.to_ascii_lowercase().as_str())).then_some(role),
+        _ => (!name.is_empty()).then_some(role),
+    }
+}
+
+/// The middle of the part of `rect` inside `window` (both left, top, width,
+/// height); None when next to nothing of it shows there.
+pub fn middle(rect: [f64; 4], window: [f64; 4]) -> Option<(f64, f64)> {
+    let (l, t) = (rect[0].max(window[0]), rect[1].max(window[1]));
+    let r = (rect[0] + rect[2]).min(window[0] + window[2]);
+    let b = (rect[1] + rect[3]).min(window[1] + window[3]);
+    (r - l >= 3.0 && b - t >= 3.0).then_some(((l + r) / 2.0, (t + b) / 2.0))
+}
+
+/// How far from the model's point the words may be (screen pixels). It reads
+/// what is on the screen right, and points at it within a button or two.
+pub const REACH: f64 = 260.0;
+
+/// Of the elements found (`name`, `[left, top, width, height]`), the one the
+/// words mean: the nearest to the point within REACH, counting a name that
+/// only holds the words as further away.
+pub fn meant(words: &str, point: (f64, f64), found: &[(String, [f64; 4])]) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (i, (name, [l, t, w, h])) in found.iter().enumerate() {
+        if *w < 2.0 || *h < 2.0 {
+            continue;
+        }
+        let Some(rank) = carries(name, words) else { continue };
+        let dx = (l - point.0).max(point.0 - (l + w)).max(0.0);
+        let dy = (t - point.1).max(point.1 - (t + h)).max(0.0);
+        let far = dx.hypot(dy);
+        if far > REACH {
+            continue;
+        }
+        let cost = far + 60.0 * rank as f64;
+        if best.is_none_or(|(b, _)| cost < b) {
+            best = Some((cost, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
 /// role and names, rect within a pixel. None when it is gone.
@@ -313,6 +484,79 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn the_words_read_on_a_target_find_it_nearby() {
+        let chips = [
+            ("All".to_string(), [455.0, 147.0, 40.0, 32.0]),
+            ("Unwatched".to_string(), [503.0, 147.0, 94.0, 32.0]),
+            ("Videos".to_string(), [605.0, 147.0, 68.0, 32.0]),
+            ("Recently uploaded".to_string(), [681.0, 147.0, 139.0, 32.0]),
+            ("My videos".to_string(), [72.0, 160.0, 90.0, 32.0]),
+        ];
+        // A chip off to either side: the one that says so is meant.
+        assert_eq!(meant("Videos", (736.0, 157.0), &chips), Some(2));
+        assert_eq!(meant("videos", (540.0, 157.0), &chips), Some(2));
+        assert_eq!(meant("Recently", (640.0, 157.0), &chips), Some(3));
+        // Not there, or far away: the point stays the model's own.
+        assert_eq!(meant("Shorts", (640.0, 157.0), &chips), None);
+        assert_eq!(meant("Videos", (640.0, 700.0), &chips), None);
+        assert_eq!(meant("", (640.0, 157.0), &chips), None);
+    }
+
+    #[test]
+    fn a_channel_name_never_means_its_subscribe_button() {
+        assert_eq!(carries("Subscribe to Studio Kwix.", "Studio Kwix"), None);
+        assert_eq!(
+            carries("Subscribe to The Long Channel Name Here", "The Long Channel Name Here"),
+            None
+        );
+        assert_eq!(carries("Subscribe to Studio Kwix.", "Subscribe"), Some(1));
+        assert_eq!(carries("Go to Studio Kwix", "Studio Kwix"), Some(2));
+        assert_eq!(
+            carries("How bridges are built by Studio Kwix 2 days ago", "Studio Kwix"),
+            None
+        );
+        let found = [("Subscribe to Studio Kwix.".to_string(), [300.0, 740.0, 110.0, 36.0])];
+        assert_eq!(
+            meant("Studio Kwix", (290.0, 750.0), &found),
+            None,
+            "the point stays the model's own"
+        );
+    }
+
+    #[test]
+    fn what_can_be_pressed_or_typed_in_is_listed() {
+        use control::*;
+        assert_eq!(listed(BUTTON, "Search", "chrome"), Some("button"));
+        assert_eq!(listed(BUTTON, " ", "chrome"), None, "a name nobody can say");
+        assert_eq!(listed(IMAGE, "Studio Kwix", "chrome"), Some("image"));
+        assert_eq!(listed(TEXT, "3", "chrome"), Some("text"));
+        assert_eq!(listed(TEXT, "A long line about 3 mugs", "chrome"), None);
+        assert_eq!(listed(DOCUMENT, "YouTube", "chrome"), None);
+        assert_eq!(listed(DOCUMENT, "Text editor", "Notepad"), Some("document"));
+        assert_eq!(listed(WINDOW, "YouTube - Google Chrome", "chrome"), None);
+    }
+
+    #[test]
+    fn a_long_row_is_pressed_where_it_shows() {
+        let window = [0.0, 100.0, 1000.0, 800.0];
+        assert_eq!(middle([10.0, 200.0, 100.0, 40.0], window), Some((60.0, 220.0)));
+        assert_eq!(middle([0.0, 850.0, 1000.0, 400.0], window), Some((500.0, 875.0)));
+        assert_eq!(middle([0.0, 950.0, 1000.0, 400.0], window), None);
+    }
+
+    #[test]
+    fn a_title_cut_short_on_screen_is_still_found() {
+        let full = "$7 Bacon and Eggs vs $27 Bacon and Eggs #cooking #food, 4.3M views - play Short";
+        let read = "$7 Bacon and Eggs vs $27 Bacon and Eggs #cooking ...";
+        assert_eq!(search_words(read), "$7 Bacon and Eggs vs $27 Bacon");
+        assert_eq!(carries(full, read), Some(1));
+        assert_eq!(carries("Minimize", "minimize"), Some(0));
+        assert_eq!(carries("Search with your voice", "Search"), Some(1));
+        assert_eq!(carries("Research", "Search"), None);
+        assert_eq!(carries("\u{202a}Send (Ctrl-Enter)", "Send"), Some(1));
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

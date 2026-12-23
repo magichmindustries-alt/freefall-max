@@ -68,6 +68,12 @@ pub fn counts_as_user_input(e: &UserEvent) -> bool {
         )
 }
 
+/// A pointer move by the user, not the agent's own tagged move: it stops a
+/// drive glide (the user takes the mouse back).
+pub fn is_user_move(e: &UserEvent) -> bool {
+    e.tag != freefall_client_core::safety::EVENT_TAG && e.kind == UserEventKind::MouseMove
+}
+
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
 pub fn keyboard(wparam: u32, vk: u32, extra: usize, t: f64) -> Option<UserEvent> {
     let kind = match wparam {

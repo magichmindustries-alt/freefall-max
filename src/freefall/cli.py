@@ -1748,14 +1748,13 @@ def serve_notes(cfg: Config) -> list[str]:
         supplied = set(filter(None, (from_app or "").split(",")))
         where = "from Freefall.app (Keychain)" if src in supplied else "from this environment"
         notes.append(f"model {cfg.provider} uses {src}, {where}")
-    from .audio.stt import LOCAL_VENDOR, LocalURLError, language_name, loopback_url
+    from .audio.stt import LOCAL_VENDOR, OLLAMA_VENDOR, LocalURLError, language_name, loopback_url, ollama_stt_url
 
-    if split_spec(cfg.stt)[0] == LOCAL_VENDOR:
+    stt_vendor = split_spec(cfg.stt)[0]
+    if stt_vendor in (LOCAL_VENDOR, OLLAMA_VENDOR):
+        url = ollama_stt_url(cfg) if stt_vendor == OLLAMA_VENDOR else cfg.base_url_unchecked(LOCAL_VENDOR)
         try:
-            notes.append(
-                f"speech-to-text {cfg.stt} at {loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR))}: "
-                "audio stays on this Mac"
-            )
+            notes.append(f"speech-to-text {cfg.stt} at {loopback_url(url)}: audio stays on this computer")
         except LocalURLError as exc:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
     if cfg.stt_language:

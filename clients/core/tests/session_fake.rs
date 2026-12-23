@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, Front, Input, Place, Seen, Under};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -56,6 +56,7 @@ fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandl
     let (backends, handles) = fakes::backends(private.then_some(APP));
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
     if private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -317,6 +318,63 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+#[test]
+fn drive_acts_on_elements_with_the_pointer_and_keyboard_only() {
+    // Drive mode has a mouse and a keyboard and nothing else: an element line
+    // clicks the element's center, never the accessibility action.
+    let (mut c, mut brain, h) = session(Mode::Drive, true);
+    let field = AxNode {
+        role: "field".into(),
+        title: Some("Name".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [300, 400, 200, 30],
+        ..Default::default()
+    };
+    h.tree.borrow_mut().extend([
+        button("Search", [600, 300, 80, 30], true),
+        field,
+        button("Off", [10, 10, 20, 20], false),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let el = |n| json!({"table": "t1", "n": n});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "drive", "element": el(1)},
+            {"cmd_id": "c2", "line": "type #2 \"Ada\"", "frame_seq": 1, "mode": "drive", "element": el(2), "ax_only": true},
+            {"cmd_id": "c3", "line": "type #2 \"Ada\"", "frame_seq": 1, "mode": "drive", "element": el(2)},
+            {"cmd_id": "c4", "line": "press #3", "frame_seq": 1, "mode": "drive", "element": el(3)},
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["element"]["title"], json!("Search"));
+    // Passed as "no click": the brain has to check it as a click first.
+    assert!(r[1]["error"].as_str().unwrap().starts_with("ax_focus_failed"), "{r:?}");
+    assert_eq!(r[2]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[3]["error"], json!("element_disabled"));
+    assert!(h.acted.borrow().is_empty(), "no accessibility action");
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    let kinds: Vec<&str> = posted.iter().map(|e| e.split(' ').next().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "mouse_move",
+            "mouse_down",
+            "mouse_up",
+            "mouse_move",
+            "mouse_down",
+            "mouse_up",
+            "unicode"
+        ],
+        "a real click on each, then the text: {posted:?}"
+    );
 }
 
 #[test]
@@ -598,6 +656,35 @@ fn cmd(id: &str, line: &str) -> Value {
     json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"})
 }
 
+#[test]
+fn a_burst_of_clicks_lets_go_of_the_live_capture_between_frames() {
+    // Live, each click waited 16 ms for the screen while it was captured.
+    let (mut c, mut brain, h) = drive_session();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "click 10 10"), cmd("c2", "click 20 10")]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    assert_eq!(*h.pauses.borrow(), 0, "two clicks are not a burst");
+    command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c3", "click 30 10"),
+            cmd("c4", "click 40 10"),
+            cmd("c5", "press a"),
+            cmd("c6", "type \"b\"")
+        ]),
+    );
+    assert_eq!(*h.pauses.borrow(), 2, "the third and fourth; keys never");
+    assert!(c.capture_once().unwrap(), "the next frame captures again");
+    while !brain.idle() {}
+    std::thread::sleep(Duration::from_millis(200));
+    command(&mut brain, &mut c, json!([cmd("c7", "click 50 10")]));
+    assert_eq!(*h.pauses.borrow(), 2, "a click later on is no burst");
+}
+
 /// A monitor that hands out one batch of user events per poll, in order.
 fn monitor(polls: Vec<Vec<UserEvent>>) -> Box<dyn FnMut() -> Vec<UserEvent>> {
     let mut polls = polls.into_iter();
@@ -834,6 +921,249 @@ fn client_state_never_names_another_app() {
     assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+}
+
+fn front(pid: u32) -> Front {
+    Front {
+        pid,
+        app: "notepad".into(),
+        title: "Notes - Notepad".into(),
+        windows: Some(vec![("chrome".into(), "YouTube - Google Chrome".into())]),
+        focus: Some(("document".into(), "Text editor".into())),
+        pointer: Point { x: 700.0, y: 300.0 },
+    }
+}
+
+#[test]
+fn each_frame_tells_the_brain_the_front_app_its_focus_and_the_pointer() {
+    // The whole screen is shared: the app in front and what has keyboard
+    // focus go with each frame, after the last command that had run, so
+    // typed text into a text field runs without asking.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.front.borrow_mut() = Some(front(7));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    assert!(brain.expect(ev::CLIENT_STATE)["ax_focus"].get("after_cmd").is_none());
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c_000000000004", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(state["frontmost_app"], json!("notepad"));
+    // What is open goes too: the model saw Chrome in the taskbar and opened
+    // it again while it was already loading.
+    assert_eq!(state["window_title"], json!("Notes - Notepad"));
+    assert_eq!(
+        state["windows"],
+        json!([{"app": "chrome", "title": "YouTube - Google Chrome"}])
+    );
+    assert_eq!(state["pointer"], json!({"x": 700.0, "y": 300.0}));
+    assert_eq!(
+        state["ax_focus"],
+        json!({"role": "document", "title": "Text editor", "after_cmd": "c_000000000004"})
+    );
+}
+
+#[test]
+fn with_a_target_another_apps_focus_and_name_never_leave() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    *h.front.borrow_mut() = Some(front(7));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::AX_ELEMENTS);
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(state["frontmost_app"], Value::Null);
+    for private in ["ax_focus", "window_title", "windows"] {
+        assert!(state.get(private).is_none(), "{private} {state}");
+    }
+    // The target in front: its name and focus go.
+    *h.front.borrow_mut() = Some(front(APP.pid));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.expect(ev::AX_ELEMENTS);
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(state["frontmost_app"], json!("FixtureApp"));
+    assert_eq!(state["ax_focus"]["title"], json!("Text editor"));
+}
+
+#[test]
+fn a_point_on_the_shared_screen_is_named_when_the_brain_asks() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.under.borrow_mut() = Some(Under {
+        role: "button".into(),
+        name: "Send".into(),
+        window: "New message - Gmail".into(),
+        app: "chrome".into(),
+        center: Some((700.5, 130.5)),
+    });
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.say("ax.query", json!({"query_id": "q1", "at": [640, 360], "name": "Send"}));
+    c.pump(T).unwrap();
+    let r = brain.expect("ax.result");
+    let place = r["under"]["at"].clone();
+    assert_eq!(
+        r["under"],
+        json!({"role": "button", "name": "Send", "window": "New message - Gmail", "app": "chrome", "at": place})
+    );
+    assert!(
+        place[0].as_f64().unwrap() > 0.0 && place[1].as_f64().unwrap() > 0.0,
+        "{place}"
+    );
+    brain.say("ax.query", json!({"query_id": "q2", "focus": true}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["query_id"], json!("q2"));
+    let asked = h.asked.borrow().clone();
+    assert!(
+        matches!(asked[0].0, Some((x, _)) if x > 600.0) && asked[1] == (None, None),
+        "{asked:?}"
+    );
+    assert_eq!(asked[0].1.as_deref(), Some("Send"));
+    // Bound to one app, nothing on the rest of the screen is named.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    *h.under.borrow_mut() = Some(Under::default());
+    assert!(c.capture_once().unwrap());
+    for _ in 0..3 {
+        brain.next();
+    }
+    brain.say("ax.query", json!({"query_id": "q3", "at": [1, 1]}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result").get("under").is_none());
+    assert!(h.asked.borrow().is_empty());
+}
+
+#[test]
+fn words_in_the_open_text_are_found_where_the_newest_frame_shows_them() {
+    let place = |x: f64| Place {
+        from: (x, 130.5),
+        to: (x + 30.0, 130.5),
+        space_before: true,
+        space_after: false,
+    };
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.found.borrow_mut() = Some(vec![place(700.5), place(-900.0)]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.say("ax.query", json!({"query_id": "f1", "find": "cat"}));
+    c.pump(T).unwrap();
+    let r = brain.expect("ax.result");
+    let rows = r["found"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only what the frame shows: {r}");
+    assert!(rows[0]["x2"].as_i64().unwrap() > rows[0]["x1"].as_i64().unwrap(), "{r}");
+    // No text there, or a password: it says so by leaving it out.
+    *h.found.borrow_mut() = None;
+    brain.say("ax.query", json!({"query_id": "f2", "find": "cat"}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result").get("found").is_none());
+    // Bound to one app, nothing of the rest of the screen is told.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    *h.found.borrow_mut() = Some(vec![place(700.5)]);
+    assert!(c.capture_once().unwrap());
+    for _ in 0..3 {
+        brain.next();
+    }
+    brain.say("ax.query", json!({"query_id": "f3", "find": "cat"}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result").get("found").is_none());
+}
+
+#[test]
+fn the_open_text_is_told_only_when_everything_stays_on_this_computer() {
+    let ask = |allowed: bool, scoped: bool| {
+        let (mut c, mut brain, h) = session(Mode::DryRun, scoped);
+        c.allow_early_screen(allowed);
+        *h.text.borrow_mut() = Some("Milk\nEggs".into());
+        brain.say("ax.query", json!({"query_id": "t1", "text": true}));
+        c.pump(T).unwrap();
+        brain.expect("ax.result")["text"].clone()
+    };
+    assert_eq!(ask(true, false), json!("Milk\nEggs"));
+    assert_eq!(
+        ask(false, false),
+        json!(null),
+        "the brain uses something that is not here"
+    );
+    assert_eq!(ask(true, true), json!(null), "one app is shared, not the screen");
+}
+
+#[test]
+fn the_front_window_is_listed_where_the_newest_frame_shows_it() {
+    let row = |name: &str, center| Seen {
+        role: "button".into(),
+        name: name.into(),
+        center,
+        on: Some(true),
+    };
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.seen.borrow_mut() = Some(vec![
+        row("Subscribe", (700.5, 130.5)),
+        row("Off the screen", (-900.0, 40.0)),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    brain.say("ax.query", json!({"query_id": "s1", "seen": true}));
+    c.pump(T).unwrap();
+    let r = brain.expect("ax.result");
+    let rows = r["seen"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only what the frame shows: {r}");
+    assert_eq!(rows[0]["name"], json!("Subscribe"));
+    assert!(
+        rows[0]["x"].as_i64().unwrap() > 0 && rows[0]["y"].as_i64().unwrap() > 0,
+        "{r}"
+    );
+    // Too slow, or closing: it says so by leaving the list out.
+    *h.seen.borrow_mut() = None;
+    brain.say("ax.query", json!({"query_id": "s2", "seen": true}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result").get("seen").is_none());
+    // Bound to one app, nothing of the rest of the screen is listed.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    *h.seen.borrow_mut() = Some(vec![row("Subscribe", (700.5, 130.5))]);
+    assert!(c.capture_once().unwrap());
+    for _ in 0..3 {
+        brain.next();
+    }
+    brain.say("ax.query", json!({"query_id": "s3", "seen": true}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result").get("seen").is_none());
+}
+
+#[test]
+fn with_its_own_mouse_the_users_input_is_no_takeover_but_escape_twice_is() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.own.borrow_mut() = true;
+    c.set_user_monitor(monitor(vec![vec![], vec![CLICK], vec![esc(1.0), esc(1.2)]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "press a"), cmd("c2", "press b"), cmd("c3", "press c")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": ["c3"], "released": []})
+    );
+    let keys: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(keys, ["key_down a", "key_up a", "key_down b", "key_up b"]);
+}
+
+#[test]
+fn a_backend_that_cannot_read_the_front_sends_no_state() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    assert!(brain.idle());
 }
 
 #[test]

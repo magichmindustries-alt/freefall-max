@@ -84,7 +84,7 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 /// Windows lists windows topmost first. For the first visible window of
 /// this app instance, pick the display showing the largest part of it.
 /// On equal areas keep the earlier display (primary first).
-pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
+pub fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
     for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
         let mut best = None;
         let mut area = 0.0;
@@ -193,7 +193,7 @@ impl FrameGuard {
 /// One accessibility node as an OS backend reads it, rect in frame pixels.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AxNode {
-    /// Normalized role: button, field, link, tab, menuitem, cell, row, checkbox,
+    /// Normalized role: button, field, link, tab, menuitem, cell, row, treeitem, checkbox,
     /// radio, combobox, slider, text, image, group, window, ...
     pub role: String,
     pub title: Option<String>,
@@ -258,9 +258,9 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
 }
 
 pub const MAX_ELEMENTS: usize = 150;
-const CONTROLS: [&str; 13] = [
-    "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider", "document",
-    "terminal",
+const CONTROLS: [&str; 14] = [
+    "button", "field", "link", "tab", "menuitem", "cell", "row", "treeitem", "checkbox", "radio", "combobox", "slider",
+    "document", "terminal",
 ];
 const CONTENT: [&str; 2] = ["text", "image"];
 

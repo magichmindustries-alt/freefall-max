@@ -50,6 +50,100 @@ IMPERATIVE = re.compile(
     re.I,
 )
 
+# Always listening hears whole sentences: one that starts with a computer
+# command ("delete the file", "maximize this", "reply to Dana") is said to
+# the computer even when its verb is not in IMPERATIVE, which matches
+# anywhere. Only the first word counts here, after a filler ("ok, save
+# it"), so talk that merely contains the verb ("I'll save you a seat")
+# stays room talk.
+_LEAD = r"^\s*(?:(?:hey|ok|okay|now|and|then|also|so|actually|alright)[,\s]+)*"
+COMMAND_START = re.compile(
+    _LEAD + r"(delete|remove|save|copy|paste|cut|select|minimi[sz]e|maximi[sz]e|rename|create|make (?!sure)|add|"
+    r"put|set|turn|switch|launch|run|read|check|reply|forward|print|download|upload|refresh|reload|undo|redo|"
+    r"zoom|fill|press|hit|drag|navigate|mute|unmute|pause|resume|enter|sign (?:in|out)|log (?:in|out)|book|"
+    r"schedule|tell me|show me|explain|summari[sz]e|translate|answer|compose|draft|edit|change|fix|sort|empty|"
+    r"install|uninstall|share|pin|bookmark|highlight|replace|insert|format|describe|look up|google|focus|hide|"
+    r"exit|quit|bring up|pull up|dismiss|archive|go back|go forward|jump to|alt[\s-]*tab|backspace|escape|"
+    r"draw|circle(?! back)|underline|point (?:to|at|out)|annotate|sketch|erase|label|outline|clear|wipe|get rid of|write|cross out|"
+    r"click|double[\s-]*click|right[\s-]*click|tap|open|close|scroll|type|search|find|show)\b",
+    re.I,
+)
+# Of those, the ones nobody says to a person: no need to think twice.
+_SURE_START = re.compile(
+    _LEAD + r"(?:please\s+)?(?:open (?!your|up\b|wide)|click|double[\s-]*click|right[\s-]*click|tap on|scroll|type|search|google|"
+    r"minimi[sz]e|maximi[sz]e|copy|paste|save (?:it|this|the|that|as|my)|rename|undo|redo|refresh|reload|zoom|mute|unmute|"
+    r"pause|play|resume|close (?:the |this |that |my )?(?:tab|window|app|page|browser|program|\w+ (?:tab|window|app))|"
+    r"press|go to (?:the )?(?:\S+\.\S+|youtube|google|gmail|wikipedia|amazon|netflix|facebook|settings|next|previous|top|bottom|home ?page)|"
+    r"go back|go forward|download|bookmark|highlight|select|delete (?:this|that|it|the|my)|screenshot|log (?:in|out)|sign (?:in|out)|"
+    r"reply (?:to|that|saying|with)|send (?:an?|the|this|it)\b.*\b(?:e-?mail|mail|message)|draw|underline|circle (?!back)|point (?:to|at)|"
+    r"write|full ?screen|new tab|new (?:line|paragraph)[,:.]? \w+|add .+ to (?:the|my) (?:\w+ )?list|switch to|(?:go|switch) (?:back )?to the (?:other|last|previous) (?:window|app)|launch|"
+    r"(?:take|make|leave) (?:me )?a (?:quick |new )?note|(?:dis|re)?connect (?:(?:me )?(?:to|from) )?(?:the |my )?(?:wi-?fi|bluetooth|internet)|turn (?:on|off) (?:the )?(?:wi-?fi|bluetooth|dark mode|captions?|subtitles?|sound)|"
+    r"(?:the )?(?:sound|captions?|subtitles?|wi-?fi|bluetooth|dark mode)(?: back)? (?:on|off))\b",
+    re.I,
+)
+
+
+# Words that make the same start something said to a person ("write your name
+# at the top", "open the window, it's hot in here"): then it is thought about.
+_TO_A_PERSON = re.compile(
+    r"\byour?\b(?! (?:computer|screen|mouse|cursor|voice|volume))|\b(?:outside|upstairs|downstairs|in here|over here|the (?:door|fridge|oven|"
+    r"stove|lights?|lamp|car|dog|cat|baby|kids?|dishes|table|kitchen|bathroom|curtains?|fan|heat(?:er)?)|grandma|grandpa|mom|dad|honey|"
+    r"sweetie|with me|to bed|homework (?:first|now)|for dinner|for lunch)\b",
+    re.I,
+)
+
+
+# "Take the mug out of my cart", "turn the captions off": a verb and
+# something that only a computer has.
+_DOES = re.compile(
+    _LEAD + r"(?:(?:please|just|can you|could you|would you|will you|i want you to|i need you to|go ahead and)[,\s]+)*"
+    r"(?:take|get|give|move|go|bring|find|show|look|turn|put|set|add|remove|delete|clear|empty|open|close|start|stop|shut|restart|"
+    r"play|pause|resume|skip|like|dislike|subscribe|unsubscribe|follow|unfollow|archive|buy|order|check|uncheck|accept|decline|"
+    r"dismiss|send|forward|reply|answer|e-?mail|save|share|download|upload|make|change|switch|sort|filter|insert|exit|leave|"
+    r"raise|lower|increase|decrease|drag|drop|pick|choose|select|print|read|translate|summari[sz]e|attach|pin|unpin|hide|unhide)\b",
+    re.I,
+)
+_ONLY_A_COMPUTER = re.compile(
+    r"\b(?:(?:make|turn) everything dark(?:er)?|window (?:bigger|larger|smaller)|cart|basket|playlist|queue|tabs?|videos?|songs?|shorts|channel|captions?|subtitles?|sound|volume|brightness|wi-?fi|"
+    r"bluetooth|(?:dark|light) mode|mouse|cursor|screen|desktop|taskbar|start menu|computer|laptop|pc|browser|(?:the )internet|web ?sites?|web ?page|"
+    r"links?|buttons?|icons?|e-?mails?|inbox|spam|folders?|files?|documents?|downloads?|slides?|slide ?show|spreadsheet|cells?|font|"
+    r"paragraph|bold|comments?|watch later|history|notifications?|apps?|settings|screenshot|cookies|pop-?up|recycle bin|thumbs (?:up|down)|"
+    r"full ?screen|search (?:box|bar|results?)|address bar|youtube|google|gmail|wikipedia|amazon|netflix|spotify|notepad|calculator|"
+    r"chrome|word document|powerpoint|excel)\b",
+    re.I,
+)
+
+
+# What comes after these may be words to write: "reply thank you so much".
+_CARRIES_WORDS = re.compile(
+    _LEAD + r"(?:please\s+)?(?:type|search|google|look up|reply|write back|respond|write[,:]? (?!you|on\b|in\b)|(?:send|write) (?:an?|the) (?:e-?mail|mail|message))\b", re.I
+)
+
+
+def starts_a_command(text: str) -> bool:
+    if (m := _CARRIES_WORDS.search(text)) is not None:
+        # Of these only the first two can tell ("write your name down").
+        text = m[0] + " " + " ".join(re.sub(r"\byou\b", "", text[m.end() :]).split()[:2])
+        if re.search(r"\byour?\b", text) is None:
+            return True
+    asked = re.sub(r"(?i)^(\s*(?:(?:hey|ok|okay|so|right|now|please)[,\s]+)*)(?:can|could|would|will)\s+you\s+(?:please\s+)?", r"\1", text)
+    if asked != text and _TO_A_PERSON.search(asked) is None:
+        return _SURE_START.search(text) is not None or _DOES.match(asked) is not None and _ONLY_A_COMPUTER.search(asked) is not None
+    if _TO_A_PERSON.search(text) is not None:
+        return False
+    return _SURE_START.search(text) is not None or (
+        _DOES.match(text) is not None and _ONLY_A_COMPUTER.search(text) is not None
+    )
+
+
+# A question put to the computer ("What is the capital of France?"): a
+# question word first and a question mark last. Less sure than a command:
+# people ask each other questions too.
+QUESTION = re.compile(
+    _LEAD + r"(what|what's|whats|how|where|when|who|which|why|is there|are there|is it|can i|do i|should i)\b.*\?\s*$",
+    re.I | re.S,
+)
+
 
 # The same two lists in the languages the docs cover (es, fr, de, pt, ru with
 # word boundaries; ar, hi, zh, ja, ko as plain substrings, since their words
@@ -236,7 +330,12 @@ class LocalDecider:
             a = Answer(q.name, q.kind, backend=self.name)
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
-                    a.probability = 0.85 if imperative(text) else 0.3
+                    if imperative(text) or COMMAND_START.search(text):
+                        a.probability = 0.85
+                    elif QUESTION.search(text):
+                        a.probability = 0.6
+                    else:
+                        a.probability = 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
                 else:

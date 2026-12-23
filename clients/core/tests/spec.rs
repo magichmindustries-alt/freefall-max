@@ -160,6 +160,16 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            ax_focus: Some(AxFocus {
+                role: "field".into(),
+                title: "Search".into(),
+                after_cmd: Some("c_000000000003".into()),
+            }),
+            window_title: Some("Notes".into()),
+            windows: Some(vec![OpenWindow {
+                app: "chrome".into(),
+                title: "YouTube - Google Chrome".into(),
+            }]),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -198,6 +208,37 @@ fn client_payloads_fit_the_spec() {
             app: None,
             elements: els,
             frame: Some([10, 10]),
+            under: Some(AxUnder {
+                role: "button".into(),
+                name: "Send".into(),
+                window: "Inbox - Mail".into(),
+                app: "olk".into(),
+                at: Some([412.0, 96.0]),
+            }),
+            seen: Some(vec![AxSeen {
+                role: "button".into(),
+                name: "Send".into(),
+                x: 412,
+                y: 96,
+                on: Some(false),
+            }]),
+            found: Some(vec![AxFound {
+                x1: 10,
+                y1: 20,
+                x2: 40,
+                y2: 20,
+                before: true,
+                after: false,
+            }]),
+            text: Some("Milk\nEggs".into()),
+        },
+    );
+    keys_fit(
+        &s,
+        "InputAudioEnd",
+        &InputAudioEnd {
+            over_voice: Some(true),
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));

@@ -5,6 +5,8 @@
   gemini:<model>          Google Gemini generateContent with inline WAV audio
   whisper-local[:<model>] a Whisper server on this Mac (whisper.cpp or faster-whisper),
                           loopback only: the audio never leaves the machine (README: Voice that stays on your Mac)
+  ollama:<model>          a model in Ollama on this computer that hears audio (lfm3-omni:2b),
+                          through its /v1/audio/transcriptions; loopback only, like whisper-local
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
@@ -37,6 +39,11 @@ from .local_speech import LocalSpeechError, LocalTranscription, is_local
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
+OLLAMA_VENDOR = "ollama"
+OLLAMA_URL = "http://127.0.0.1:11434/v1"
+# Speech-to-text on a server bound to this computer's loopback: the audio
+# never leaves it (loopback_url, no proxy, no redirect).
+LOOPBACK_VENDORS = frozenset({LOCAL_VENDOR, OLLAMA_VENDOR})
 
 # Codes for the languages the docs and the app offer. Any ISO 639-1 code works.
 LANGUAGES = {
@@ -243,6 +250,12 @@ def loopback_url(url: str) -> str:
     return str(u).rstrip("/")
 
 
+def plain_http(url: str) -> dict:
+    """httpx client options for `url`: no TLS context for a plain http URL
+    (verify only applies to https; building it loads every CA certificate)."""
+    return {"verify": False} if url.lower().startswith("http://") else {}
+
+
 class LocalWhisper(OpenAITranscription):
     """OpenAI-compatible transcription on a Whisper server bound to loopback.
 
@@ -250,8 +263,17 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
-        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
+    server = "Whisper server"  # "No local Whisper server"
+    short = "Whisper"  # "Local Whisper error"
+    setup = (
+        "Start it as in the README section Voice that stays on your Mac, pick a speech model on this Mac, "
+        "or turn off Voice stays on this Mac in Settings > Voice."
+    )
+
+    def __init__(
+        self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0, vendor: str = LOCAL_VENDOR
+    ):
+        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), vendor, language)
         self.timeout_s = timeout_s
 
     @property
@@ -260,7 +282,13 @@ class LocalWhisper(OpenAITranscription):
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=httpx.Timeout(self.timeout_s, connect=2.0)
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(self.timeout_s, connect=2.0),
+            # Plain http to loopback has no TLS: skip loading the certificate
+            # bundle, which a new client does on the event loop (100-170 ms
+            # on Windows, for every utterance).
+            **plain_http(self.base_url),
         )
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
@@ -280,30 +308,62 @@ class LocalWhisper(OpenAITranscription):
             # port are named, never the URL's path or query.
             where = httpx.URL(self.base_url).netloc.decode("ascii")
             raise LocalSpeechError(
-                "No local Whisper server. See Settings.",
-                f"No local Whisper server answers at {where} ({type(exc).__name__}). Start it as in "
-                "the README section Voice that stays on your Mac, pick a speech model on this Mac, or turn off Voice stays on this Mac "
-                "in Settings > Voice.",
+                f"No local {self.server}. See Settings.",
+                f"No local {self.server} answers at {where} ({type(exc).__name__}). {self.setup}",
             ) from exc
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.is_redirect or 300 <= resp.status_code < 400:
             # The audio reached the loopback server; only the redirect is not followed.
             raise LocalSpeechError(
-                f"Local Whisper redirected (HTTP {resp.status_code}).",
-                f"Local Whisper redirected (HTTP {resp.status_code}); not followed.",
+                f"Local {self.short} redirected (HTTP {resp.status_code}).",
+                f"Local {self.short} redirected (HTTP {resp.status_code}); not followed.",
             )
         if resp.status_code >= 400:
             # No server text: it can echo the transcript or the request.
             raise LocalSpeechError(
-                f"Local Whisper error (HTTP {resp.status_code}).",
-                f"Local Whisper error (HTTP {resp.status_code}). Try again or type.",
+                f"Local {self.short} error (HTTP {resp.status_code}).",
+                f"Local {self.short} error (HTTP {resp.status_code}). {self.on_error}",
             )
         try:
             return (resp.json().get("text") or "").strip()
         except (ValueError, AttributeError):
             raise LocalSpeechError(
-                "Local Whisper answer unreadable.", "Local Whisper returned an unreadable answer."
+                f"Local {self.short} answer unreadable.", f"Local {self.short} returned an unreadable answer."
             ) from None
+
+    on_error = "Try again or type."
+
+
+def ollama_stt_url(config: Config) -> str:
+    """Ollama's OpenAI-compatible URL, for speech. The provider default names
+    `localhost`, which loopback_url refuses (a hosts file can point a name
+    elsewhere), so that becomes 127.0.0.1; a remote Ollama is refused there."""
+    url = config.base_url_unchecked(OLLAMA_VENDOR) or OLLAMA_URL
+    try:
+        u = httpx.URL(url)
+    except Exception:
+        return url  # loopback_url says why
+    if u.host == "localhost":
+        url = str(u.copy_with(host="127.0.0.1"))
+    return url.rstrip("/")
+
+
+class OllamaTranscription(LocalWhisper):
+    """A model in Ollama on this computer that hears audio (`ollama:lfm3-omni:2b`),
+    through Ollama's OpenAI-compatible /v1/audio/transcriptions. The same
+    rules as LocalWhisper: loopback only, no redirects, no proxy, no key."""
+
+    server = "Ollama"
+    short = "Ollama"
+    setup = "Start Ollama (it listens on 127.0.0.1:11434), or pick another speech model."
+
+    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 120.0):
+        if not model:
+            raise ValueError("ollama speech-to-text needs a model that hears audio, e.g. ollama:lfm3-omni:2b")
+        # 120 s: the first utterance waits while Ollama loads the model.
+        super().__init__(model, base_url, language, timeout_s, vendor=OLLAMA_VENDOR)
+        self.on_error = f"Check that {model} is pulled (ollama pull {model}) and can hear audio."
+
 
 
 async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
@@ -413,7 +473,7 @@ def voice_stays_local(config: Config) -> bool:
     """True when speech-to-text is the loopback Whisper server or a speech
     model the brain runs itself ("Voice stays on this Mac"). Live mode, which
     streams the mic to its model, is refused then."""
-    return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
+    return split_spec(config.stt)[0] in LOOPBACK_VENDORS or is_local(config.stt)
 
 
 def make_stt(spec: str, config: Config) -> STT:
@@ -425,6 +485,8 @@ def make_stt(spec: str, config: Config) -> STT:
         return OffSTT()
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+    if vendor == OLLAMA_VENDOR:
+        return OllamaTranscription(model, ollama_stt_url(config), language)
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":

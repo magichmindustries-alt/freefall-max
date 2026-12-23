@@ -55,6 +55,9 @@ def client(base_url: str = "") -> httpx.AsyncClient:
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
+            # A plain http URL (a local Ollama) has no TLS: no certificate
+            # bundle to load on the event loop. https keeps verification.
+            **({"verify": False} if base_url.lower().startswith("http://") else {}),
         )
         _clients[base_url] = (loop, c)
     else:

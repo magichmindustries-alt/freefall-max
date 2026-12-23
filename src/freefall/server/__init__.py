@@ -103,6 +103,10 @@ class Hub:
         # restart cannot name a task of the new process either (public #1159).
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
         self._nonces = set()  # owner nonces already used: a proof is good once
+        # The owner app's voice state (dictation on, the last scroll for
+        # "again"): an always-listening app connects anew for each request
+        # (clients/windows-gui run.rs), and this must outlive the connection.
+        self.voice: dict = {}
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
 
     @property
@@ -149,6 +153,8 @@ class Hub:
                 return
             s.owner = proof is not None
             s.owner_proof = proof
+            if s.owner:
+                s.voice = self.voice
             await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:

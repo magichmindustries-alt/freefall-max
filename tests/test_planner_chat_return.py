@@ -353,8 +353,15 @@ def test_return_with_no_known_app_still_asks(monkeypatch):
 
 
 @pytest.mark.parametrize("app", ["com.apple.Notes", "notepad.exe", "Notepad", "code", "winword"])
-def test_windows_has_no_exemption(monkeypatch, app):
+def test_windows_gets_no_exemption_for_bundle_ids_or_bare_names(monkeypatch, app):
+    # Windows apps count only as the brain names them from the client's
+    # process name: "exe:notepad" (test_windows_editor_return.py).
     assert verdict(monkeypatch, "press return", DOC, platform="windows", app=app).action == "confirm"
+
+
+def test_a_windows_exe_name_is_exempt_only_from_a_windows_client(monkeypatch):
+    assert verdict(monkeypatch, "press return", DOC, platform="windows", app="exe:notepad").action == "allow"
+    assert verdict(monkeypatch, "press return", DOC, platform="macos", app="exe:notepad").action == "confirm"
 
 
 @pytest.mark.parametrize(
