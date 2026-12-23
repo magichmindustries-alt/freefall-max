@@ -15,8 +15,11 @@ param(
     [int]$Port = 8765
 )
 $ErrorActionPreference = "Stop"
-# The brain: FREEFALL_BRAIN_EXE, else `freefall` on PATH, else C:\ffvenv.
+# The brain: FREEFALL_BRAIN_EXE, else the project's .venv, else `freefall` on
+# PATH, else C:\ffvenv.
 $Brain = $env:FREEFALL_BRAIN_EXE
+$Venv = Join-Path $PSScriptRoot "..\..\..\.venv\Scripts\freefall.exe"
+if (-not $Brain -and (Test-Path $Venv)) { $Brain = $Venv }
 if (-not $Brain) { $Brain = (Get-Command freefall -ErrorAction SilentlyContinue).Source }
 if (-not $Brain) { $Brain = "C:\ffvenv\Scripts\freefall.exe" }
 # The optimized build when there is one: screenshots, speech detection and
