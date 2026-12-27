@@ -2046,7 +2046,7 @@ class Brain:
             self.print("certain from the words and the screen: no model needed")
             parser = LineParser(width=frame.width, height=frame.height)
             parser.named = True
-            stream = _said(planned + ("\n" if self._planned else '\ndone "Did it."\n'))
+            stream = self.lines_of(planned + ("\n" if self._planned else '\ndone "Did it."\n'))
         else:
             stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
@@ -2672,6 +2672,10 @@ class Brain:
         """Lines to run just before `cmd`; None: `cmd` itself is not needed. Sets `_turn_cut` instead when `cmd`
         and what follows it must wait for a look at the new screen."""
         return []
+
+    def lines_of(self, planned: str):
+        """The lines of a rule, as a reply that comes in."""
+        return _said(planned)
 
     async def direct(self) -> str:
         """The lines for a request that is certain without the model, or ""."""

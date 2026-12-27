@@ -130,7 +130,9 @@ try {
     # Wait for the app itself: Start-Process -Wait also waits for every
     # program the app opened (PowerPoint, say), so the brain outlived the app.
     $appProc = Start-Process -FilePath $App -ArgumentList @("--brain", $Url) -PassThru
-    $appProc.WaitForExit()
+    # Meanwhile the models stay loaded: an update of Ollama or a sleep of the
+    # PC drops them, and the next request would wait 15 seconds for them.
+    while (-not $appProc.WaitForExit(60000)) { foreach ($m in $warm) { [void](Set-Loaded $m "-1m") } }
 }
 finally {
     if (-not $brainProc.HasExited) { Stop-Process -Id $brainProc.Id -Force; Write-Host "Brain stopped." }

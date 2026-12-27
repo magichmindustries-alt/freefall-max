@@ -23,7 +23,7 @@ from collections import Counter
 from functools import lru_cache
 
 from ..audio import attention
-from . import chords, plans, restraint
+from . import buttons, chords, plans, restraint
 from .said import SAID
 
 SYSTEM = """You turn what a person says to their computer into plain commands. Write only the commands, each on its own line, in the order they are to be done. Leave out reasons, greetings, feelings and filler. Never add a command that was not asked for. When they correct themselves, only what they want in the end counts. Keep names, words to search for and words to write exactly as they were said.
@@ -205,6 +205,8 @@ def worth_asking(task: str) -> bool:
     """Words that may mean something plainer. Not a question, which is
     answered, and not words to write, which stay as they are."""
     said = restraint.bare(task)
+    if buttons.plain_click(task):
+        return False
     if _A_VIDEO_ON.search(task):
         return said.isascii() and len(said.split()) <= 60
     if attention.wants_to_know(task):

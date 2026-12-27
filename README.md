@@ -15,6 +15,11 @@ It is built on [Freefall](https://github.com/walidboulanouar/freefall) (MIT lice
 - **Fast.** Many everyday requests are handled by rules without asking an AI model.
 - **Careful.** It asks before sending an email, paying, or deleting something for good. If what you ask for isn't on the screen, it says so.
 - **Apps, web, email and files.** Open and close things, search, fill in text, sort out emails and files.
+- **Long requests.** Say several things in one go: "open the email from Dana, reply that I'll come at five, then delete the one from the shop". It does them one after the other.
+- **Checks its work.** After many steps it looks whether it really happened: the video is at 720p, the tab came to the front, the folder is there. If not, it tries once more, and then tells you honestly.
+- **Slide shows.** "Make a five slide presentation about volcanoes" writes it in PowerPoint. Google Slides is there too, but not tried yet.
+- **Terminal commands.** "Open PowerShell and go to my documents folder". Commands that change something wait until you say "run it", and deleting ones are never run.
+- **Simple 3D models.** "Make a 3D model of a red house and two trees", then "make the house taller", "add a dog", "download it". It knows about 50 things and shows them in the OpenSCAD web page.
 - **Dictation.** Say "start dictation" and talk. Say "stop" when you're done.
 - **Minecraft and Roblox.** Walk, look around, mine, build and use your inventory by voice.
 - **Private.** Speech and screenshots go to models running on your computer through Ollama. Web pages you ask it to open are ordinary web traffic.
@@ -79,6 +84,8 @@ To turn that off, run the same line with `-Remove` on the end.
 | Stop what it's doing | Say "stop", tap the orb, or press Esc twice |
 | Quit | Right-click the orb, then **Quit Freefall** |
 | Ask something | Just ask: "what is 12 times 7?" |
+| Read a long page | "Scroll down slowly", then "faster", "slower" or "stop" |
+| Pick one of several buttons | Say "click copy". When there are several it numbers them: say "two" |
 | Play Minecraft | Have the game in front, then say "walk forward", "look left", "mine", "open inventory" |
 
 ## How it works
@@ -94,6 +101,18 @@ flowchart LR
     F -- yes --> G[Asks you first]
     F -- no --> H[Done]
 ```
+
+## Things it may never close
+
+Put them in the file `.freefall/keep_open.json` in your user folder, and restart Freefall:
+
+```json
+[
+  {"app": "chrome", "title": "live stream", "called": "the live stream tab"}
+]
+```
+
+It then refuses to close that program, window or tab, or to leave that page, whatever is asked. `title` is optional.
 
 ## Good to know
 

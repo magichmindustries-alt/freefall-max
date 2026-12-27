@@ -544,8 +544,8 @@ _MORE_WAYS = (
     (r"(?:(?:right|ok|okay|now|and|then)[\s,]+)*(?:(?:take|get|bring|send)\s+me\s+|go\s+|let's\s+go\s+)?(?:(?:straight|right|up|on|over|off|along|back|through)\s+)*to\s+the\s+(?:tills?|check\s?out)(?:\s+(?:please|now|then))*", lambda m: ["go to the checkout"]),
     # "Open the bottom one in another tab so I don't lose this list"
     (rf"open\s+(?:up\s+)?the\s+(?P<n>{_NTH})\s+(?:one|link|result|article|page)\s+in\s+(?:another|a\s+new|a\s+different|a\s+separate|its\s+own)\s+(?:tab|page)" + _WHY, lambda m: [f"open the { {'top': 'first', 'bottom': 'last'}.get(m['n'].lower(), m['n'].lower())} result in a new tab"]),
-    # "Keep going down, I've read this bit"
-    (r"(?:keep|carry\s+on)\s+(?:going|scrolling|moving)\s+(?P<d>down|up)(?:\s+(?:a\s+(?:little\s+)?bit|please|(?:on\s+)?the\s+page))*" + _WHY, lambda m: [f"scroll {m['d'].lower()}"]),
+    # "Keep going down a bit, I've read this"
+    (r"(?:keep|carry\s+on)\s+(?:going|scrolling|moving)\s+(?P<d>down|up)\s+a\s+(?:little\s+)?bit(?:\s+(?:please|(?:on\s+)?the\s+page))*" + _WHY, lambda m: [f"scroll {m['d'].lower()}"]),
     # "Go right down to the end of it"
     (r"(?:go|take\s+me|get|scroll|move)\s+(?:(?:right|all\s+the\s+way|straight|way)\s+)*(?:down|up|back\s+up)\s+to\s+the\s+(?:very\s+)?(?P<e>end|bottom|start|top|beginning)(?:\s+of\s+(?:it|this|that|the\s+(?:page|article|list|results)))?(?:\s+(?:please|now))*", lambda m: [f"scroll to the {'bottom' if m['e'].lower() in ('end', 'bottom') else 'top'}"]),
     # "Write this down, close the window and lock the back door before bed"

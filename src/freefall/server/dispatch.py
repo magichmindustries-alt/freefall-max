@@ -18,8 +18,9 @@ from PIL import Image
 from .. import draw, instant
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain import chords, game, plainly, plans, restraint, rewrite, sites, when
+from ..brain import buttons, chords, game, keep, model3d, outcome, plainly, plans, restraint, rewrite, scrolling, shapes, sites, slides, splitting, terminal, when
 from ..brain.ahead import Ahead
+from . import icons
 from ..brain.loop import ARRIVE_MAX_S, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..decide.local import starts_a_command
@@ -39,7 +40,7 @@ from ..platforms import resolve_platform
 from ..providers import Message
 from ..act.keys import normalize_key
 from ..safety import egress, email_only
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside, presses_focus
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside, presses_focus, windows_asks, windows_deny
 from ..tasks.routines import Recording
 
 
@@ -77,7 +78,7 @@ READ_FOR_NOTE, WRITE_WHAT_WAS_READ, WAIT_FOR_TEXT = "read for the note:", "write
 READS_OUT = "You read a screen to the user. Reply with only the words they ask for, exactly as they stand there, and nothing else."
 _FOR_A_NOTE = re.compile(
     r"(?:copy|take|get|grab|put|write|note)\s+(?:down\s+)?(?P<what>(?:the|this|that)\s+(?!(?:link|address|url|whole|page|tab|video|email|mail|picture|image)\b)\S.*?)\s*,?\s+(?:(?:and|then)\s+)*"
-    r"(?:(?:put|paste|write|stick|save|type|copy)\s+(?:it|that|them)\s+)?(?:down\s+)?(?:in|into|on|onto|to)\s+(?:a|my|the)\s+(?:new\s+)?(?:notes?|note\s?pad)(?:\s+(?:for\s+me|please))*", re.I
+    r"(?:(?:put|paste|write|stick|save|type|copy)\s+(?:it|that|them)\s+)?(?:down\s+)?(?:in|into|on|onto|to)\s+(?:(?:a|my|the)\s+(?:new\s+)?)?(?:notes?|note\s?pad)(?:\s+(?:for\s+me|please))*", re.I
 )
 _NEWEST_FILE = re.compile(r"(?P<do>open|play|select|show(?:\s+me)?)\s+(?:the\s+|my\s+)?(?:newest|latest|most\s+recent)\s+(?:file|one|thing|document|download|picture|photo)", re.I)
 _NOT_WANTED = re.compile(r"(?:i|we)\s+(?:don'?t|do\s+not)\s+(?:(?:really|actually)\s+)?(?:want|need)\s+(?:it|this|that|this\s+one|that\s+one)(?:\s+(?:any\s*more|now|after\s+all))*", re.I)
@@ -161,6 +162,8 @@ def stale(cmd, frame, latest, now):
         latest.meta.get("display"),
     ):
         return True
+    if cmd.verb == "scroll":
+        return False  # it presses nothing, and what it scrolls moves under it
     if frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
@@ -412,6 +415,27 @@ class WireGate(SafetyGate):
                 return f'"{(name or "that spot")[:60]}" was pressed already'
         return ""
 
+    kept = ""  # why a line of this task was refused by `kept_open`
+
+    async def kept_open(self, cmd) -> str:
+        """Why this line would close something the user wants to stay open
+        (brain/keep.py), asked of the computer itself just before it runs."""
+        them, s = keep.entries(), self.s
+        if not them or cmd.verb not in MUTATING and cmd.verb != "release":
+            return ""
+        app, window = str(s.state.get("frontmost_app") or ""), str(s.state.get("window_title") or "")
+        keys, a = self.keys_down(cmd), cmd.args
+        if not keep.may_matter(cmd.verb, a, keys, app, them):
+            return ""
+        at = (a.get("x", a.get("x1")), a.get("y", a.get("y1"))) if cmd.verb in COORD_VERBS else None
+        under = await (s.under(at=at) if at and at[0] is not None else s.under(focus=True)) or {}
+        seen = [(under.get("app") or app, under.get("window") or window), (app, window)]
+        for app_, window_ in dict.fromkeys(seen):
+            for name in dict.fromkeys((under.get("name") or "", a.get("name") or "")):
+                if why := keep.refuses(cmd.verb, a, keys, app_, window_, under.get("role") or "", name, getattr(s.planning, "on_screen", ()), them):
+                    return why
+        return ""
+
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
         s = self.s
@@ -421,6 +445,9 @@ class WireGate(SafetyGate):
             v = Verdict("allow", "")
         if self.confirm_for == "email":
             v = await self.email_only(cmd, v)
+        if v.action != "deny" and (why := await self.kept_open(cmd)):
+            self.overreach = self.kept = why
+            v = Verdict("deny", why)
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
@@ -561,6 +588,8 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if cmd.verb in MUTATING and (gate := getattr(planning, "gate", None)) is not None and hasattr(gate, "kept_open") and (why := await gate.kept_open(cmd)):
+            return ExecResult(cmd, error=f"kept_open: {why}")  # however it came here
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -652,6 +681,24 @@ def client_to_session(at, frame):
 _KEEPS_ON = re.compile(r"(?:like|dislike|save|bookmark|follow|subscribe|star|pin|shuffle)\b", re.I)
 LINK_WAIT_S = 1.2  # a link pressed on a fresh page shows something by then
 LOOK_BELOW = 8  # windows of a page
+CHECKS = (
+    "A helper works on a computer for a user. You check its next click. Answer yes when pressing that button does what the user asked or is clearly the "
+    "way there (a menu that holds it). Answer no when it does something else. Answer only yes or no."
+)
+OPENS_S, PROMPT_S = 6.0, 0.7
+_BROWSER_CALLED = {"chrome": "chrome", "msedge": "edge", "firefox": "firefox", "brave": "brave", "opera": "opera"}
+_A_TAB = re.compile(r"(?i)(?:(?:go|get|come|take\s+me|bring\s+me)\s+(?:back\s+)?(?:in)?to|(?:switch|change|return)\s+(?:back\s+)?to|open|show(?:\s+me)?|bring\s+up|find|click(?:\s+on)?)\s+(?:the|my)\s+(?P<what>\S.*?)\s+tab")
+STANDS_STILL_S = 1.0  # a page of results that shows nothing new
+MENU_WAIT_S = 1.0  # for the menu of a player
+TYPES_AT_ONCE = 900  # one `type` takes 1000 characters
+SLIDES_OPEN_S = 20.0  # PowerPoint takes its time
+MOST_NUMBERS = 20  # buttons of one name that get a number
+SAYS_WHICH_S = 45.0  # for this long a number is the answer to "which one"
+MOST_ICONS = 64
+SEEKS_WINDOWS = 40  # of a page, for "scroll until you see the comments"
+SCROLLS_ON_S = 100.0  # one "keep scrolling"
+END_OF_PAGE_S = 2.0  # the wheel turns and the picture stands still
+IN_VIEW = "You look at a screen for the user. Answer only yes or no."
 CALCULATORS = frozenset({"calculatorapp", "calculator", "calc", "win32calc"})
 LAUNCHERS = frozenset({"searchhost", "searchapp", "startmenuexperiencehost"})
 
@@ -943,6 +990,8 @@ class SessionBrain(Brain):
         focus = await s.under(focus=True) if rows else None
         self._focus_role, self._focus_name = (focus["role"], focus["name"] or "") if focus else ("", "")
         self._focus_app = (self.frontmost_app() or "").lower()
+        if self._first is None:
+            self._first = self._screen()
         self.typing_goes = (
             f'{focus["role"]} "{focus["name"][:60]}"' if focus and focus["role"] in ("field", "combobox") else ""
         )
@@ -990,9 +1039,74 @@ class SessionBrain(Brain):
         below = [r for r in rows if r[0] != "taskbar" and bar is not None and r[3] > bar[3] + 30]
         if any(r[0] in ("field", "combobox") for r in below) and re.match(r"(?:Google|New Tab|Bing) - ", str(self._front_window()[1] or "")):
             return False  # there is not much more than the box on such a page
-        return bar is not None and len(below) < 2
+        if bar is None:
+            return False
+        voice, title = getattr(self.executor.s, "voice", {}), str(self._front_window()[1] or "")
+        if not self._opening_was and (voice.get("loaded") == title or self._to_scroll()):
+            return False  # scrolled down to where it is all text, or only the wheel is wanted
+        if len(below) + len(getattr(self.executor.s, "nameless", ())) < 2:
+            return True
+        voice["loaded"] = title
+        return False
+
+    async def _in_steps(self, task):
+        """The steps the model cuts a long request into, for `parts`."""
+        if not self.cfg.named or not self._on_this_computer() or plans.IN_THE_MAIL in task:
+            return task
+        known = self.executor.s.voice.setdefault("steps", {})
+        for step in self.parts(task):
+            if step not in known and splitting.worth(step):
+                while len(known) >= 20:
+                    known.pop(next(iter(known)))
+                known[step] = splitting.steps(step, await self._ask(splitting.question(step), 300))
+                self._log("steps", of=step[:200], steps=known[step])
+        return task
 
     def parts(self, task):
+        known = getattr(self.executor.s, "voice", {}).get("steps") or {}
+        steps = [one for step in self._by_the_rules(task) for one in ([p for s in known[step] for p in plans.parts(s)] if known.get(step) else [step])]
+        steps = self._with_the_program(steps)
+        for i, (a, b) in enumerate(zip(steps, steps[1:])):
+            if m := _FOR_A_NOTE.fullmatch(f"{restraint.bare(a).rstrip(' .')} and {restraint.bare(b).rstrip(' .!?')}"):
+                return [*steps[:i], f"{READ_FOR_NOTE} {m['what']}", "open notepad", WRITE_WHAT_WAS_READ, *steps[i + 2 :]]
+        return steps
+
+    def _with_the_program(self, steps):
+        """"Make a slide show about dogs": the program it is made in comes first."""
+        out, where = [], slides.in_one(*self._front_window()) if hasattr(self, "executor") else ""
+        for step in steps:
+            show = slides.asks(step)
+            if re.match(r"(?i)open\s+(?:up\s+)?(?:microsoft\s+)?power\s?point$", restraint.bare(step).rstrip(" .!?")):
+                where = "powerpoint"
+            if model3d.asks(step) and not (out or str(self._front_window()[0] or "").lower().removesuffix(".exe") in restraint.BROWSERS):
+                out.append("open chrome")
+            if show and show.topic and not show.one and (not where or show.google and where != "google"):
+                where = "google" if show.google else "powerpoint"
+                out.append("go to slides.new" if show.google else "open powerpoint")
+            out.append(step)
+        return out
+
+    def _of_the_work(self, task):
+        """Words for the 3D model or the slides in front: "add a dog" is no
+        text to write there."""
+        if not hasattr(self, "executor"):
+            return False
+        voice, (app, title) = getattr(self.executor.s, "voice", {}), self._front_window()
+        scene = voice.get("scene")
+        if scene and (model3d.in_front(title) or time.monotonic() - voice.get("scene at", -1000.0) < model3d.LOADS_S):
+            if model3d.changed(task, scene) or model3d.turns(task) or model3d.saves(task):
+                return True
+        where = slides.in_one(app, title or "")
+        return bool(where and slides.lines(task, where, title or "", []))
+
+    def _by_the_rules(self, task):
+        if self._of_the_work(task):
+            return [task]
+        if m := terminal.OPENS_AND.fullmatch(restraint.bare(task).rstrip(" .!?")):
+            return [f"open {terminal.NAMES[m['app'].lower()]}", m["what"]]
+        if (want := terminal.asks(task)) and want.what:
+            in_front = terminal.is_one(self._front_window()[0] or "") if hasattr(self, "executor") else False
+            return [*([] if in_front else [f"open {want.app or 'powershell'}"]), f"run the command {want.what}"]
         if self._game_lines(task):
             return [task]  # "walk forward and jump" is one thing
         there, among, wanted = task.partition(plans.IN_THE_MAIL)
@@ -1216,6 +1330,37 @@ class SessionBrain(Brain):
         self.task, self.rest = steps[0], [*steps[1:], *self.rest]
         return self._by_rule()
 
+    def _to_the_browser(self) -> str:
+        """"Go back to the YouTube tab", "put it on 720p", and Calculator is
+        in front: first the browser that has it, then the rest."""
+        front, said = self._screen(), restraint.bare(self.task).rstrip(" .!?")
+        if front.app in restraint.BROWSERS or front.ran:
+            return ""
+        tab = _A_TAB.fullmatch(said)
+        video = sites._QUALITY.fullmatch(said) and sites._ABOUT_QUALITY.search(said)
+        if not tab and not video or tab and sites._tab_here(restraint.plain(tab["what"]), front):
+            return ""
+        open_ = [(app.lower().removesuffix(".exe"), title) for app, title in front.windows]
+        open_ = [(app, title) for app, title in open_ if app in _BROWSER_CALLED]
+        about = restraint.words(tab["what"]) if tab else {"youtube"}
+        fits = [w for w in open_ if about & restraint.words(w[1])] or (open_ if tab else [])
+        if not fits:
+            if tab:
+                return ""
+            self._certain, self.rest = True, []
+            return f"say {quote('I see no video in front. Tell me which window it is in.')}\ndone \"Nothing was changed.\""
+        self.task, self.rest = f"switch to {_BROWSER_CALLED[fits[0][0]]}", [self.task, *self.rest]
+        return self._by_rule()
+
+    def _folder_on_the_desktop(self) -> str:
+        """"Make a new folder called Music", and no folder is open to make it
+        in: it goes on the desktop, where they will see it."""
+        front = self._screen()
+        if front.app == "explorer" and front.title or not chords.new_folder(self.task) or front.in_browser and re.search(r"(?i)\b(?:drive|dropbox|onedrive|mail|outlook|bookmarks)\b", front.title):
+            return ""
+        self.task, self.rest = "open the desktop folder", [self.task, *self.rest]
+        return self._by_rule()
+
     async def _add_up(self):
         """"Add up the numbers in my note": read on this computer, and the
         sum is not left to the model."""
@@ -1429,7 +1574,7 @@ class SessionBrain(Brain):
     async def as_they_mean(self, task):
         """"At three, no, half past three" without what the user took back."""
         said = " ".join(task.split())
-        if not self.cfg.named or not self._on_this_computer() or self._game_lines(said):
+        if not self.cfg.named or not self._on_this_computer() or self._game_lines(said) or self._of_the_work(said):
             return task
         if other := rewrite.instead(said):
             self._log("plainly", said=said, meant=other)
@@ -1687,9 +1832,15 @@ class SessionBrain(Brain):
             # Once only: its lines end in `done`.
             self._certain, self.rest = True, []
             return lines
+        if said := self._one_of_those():
+            return said
+        if self._to_scroll():
+            return scrolling.LINES
         if self._ready:
             lines, self._ready = self._ready, ""
             return lines
+        if said := await self._in_the_terminal() or await self._on_the_slides() or await self._in_three_d():
+            return said
         if self._text_next:
             return await self._change_text()
         if self._send_next and (row := self._send_row()) is not None:
@@ -1700,7 +1851,7 @@ class SessionBrain(Brain):
             return line
         if self._sought:
             return await self._look_below()
-        if self._videos and (said := self._more_videos()):
+        if (self._videos or self._planned and restraint.which_video(self.task) is not None) and (said := self._more_videos()):
             return said
         if self._planned:
             if (said := await self._add_up() or await self._edit_words() or await self._plan_lines()) or not self._went_up:
@@ -1710,7 +1861,7 @@ class SessionBrain(Brain):
             return await self._not_here()
         if name := restraint.open_already(self.task, self.frontmost_app() or "", self._front_window()[1] or ""):
             return f'done "{name} is open already."'
-        if added := await self._add_up():
+        if added := await self._add_up() or self._folder_on_the_desktop() or self._to_the_browser():
             return added
         if self.task.startswith(READ_FOR_NOTE):
             return await self._read_for_note(self.task.removeprefix(READ_FOR_NOTE).strip())
@@ -1777,12 +1928,21 @@ class SessionBrain(Brain):
         if said := restraint.already(self.task, self.on_screen):
             self._certain = True
             return f"done {quote(said)}"
+        if said := self._out_of_full_screen() or await self._on_its_line() or self._which_button():
+            return said
         row = restraint.direct(self.task, self.on_screen)
-        start = self.clock.now()
+        if row is None and not self._moved_on and (said := await self._by_its_picture()):
+            return said
+        start = still = self.clock.now()
+        shown: set = set()
         while row is None and self._moved_on and (restraint.names_a_button(self.task) or restraint.which_video(self.task) is not None):
             # The page the step before opened is still filling up.
             if self.clock.now() - start > BUTTON_WAIT_S or self._stopping():
                 break
+            if (now := {r[1] for r in self.on_screen}) != shown:
+                shown, still = now, self.clock.now()
+            elif len(shown) > 50 and self.clock.now() - still > STANDS_STILL_S:
+                break  # it is all there, and the video is further down
             await asyncio.sleep(0.1)
             await self.read_screen()
             row = restraint.direct(self.task, self.on_screen)
@@ -1794,6 +1954,390 @@ class SessionBrain(Brain):
             # "What's in my basket": it is opened, and the answer read from it.
             return "" if self._last_line == "click" or self.gate.pressed else f'click {row[2]} {row[3]} "{restraint.short(row[1])}"\nlook'
         return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"'
+
+    async def _in_three_d(self):
+        """A model in OpenSCAD's web page: made, and then changed."""
+        if not getattr(self.executor.s, "names_clicks", False) or self.confirmed[self._part_from :] and not model3d.saves(self.task):
+            return ""
+        voice, what = getattr(self.executor.s, "voice", {}), model3d.asks(self.task)
+        there, scene = model3d.in_front(self._front_window()[1] or ""), voice.get("scene") or []
+        there = there or bool(scene) and time.monotonic() - voice.get("scene at", -1000.0) < model3d.LOADS_S and str(self._front_window()[0] or "").lower().removesuffix(".exe") in restraint.BROWSERS
+        if what is None and not (there and scene):
+            return ""
+        frame = self.ring.newest()
+        x, y = (frame.width // 2, frame.height * 11 // 20) if frame else (0, 0)
+        if what is None and frame and (way := model3d.turns(self.task)):
+            far = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1), "around": (2, 0)}[way]
+            dx, dy = far[0] * frame.width // 6, far[1] * frame.height // 5
+            self._certain = True
+            return f"drag {x - dx // 2} {y - dy // 2} {x + dx // 2} {y + dy // 2}\ndone {quote('Turned it.')}"
+        if what is None and model3d.saves(self.task):
+            row = next((r for r in self.on_screen if r[0] in restraint._PRESSABLE and re.match(r"(?i)download", r[1])), None)
+            self._certain = True
+            if row:
+                return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"\ndone "It is being downloaded."'
+            row = next((r for r in self.on_screen if r[0] in restraint._PRESSABLE and re.fullmatch(r"(?i)\W*render", r[1])), None)
+            if row and not self.gate.pressed:
+                return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"\nlook'
+            start = self.clock.now()
+            while self.clock.now() - start < 1.0 and not self._stopping():
+                await asyncio.sleep(0.1)
+                await self.read_screen()
+            return "look"
+        if what == "":
+            self._certain, self.rest = True, []
+            return f"say {quote('What shall I make? Say for example: a 3D model of a red house and two trees.')}\ndone {quote('Say what it is.')}"
+        called = {}
+        for _ in range(2):
+            got = model3d.things(what, called) if what else model3d.changed(self.task, scene, called)
+            if got is None:
+                return ""
+            if not got[1] or called:
+                break
+            for name in got[1]:  # another word for something that is known
+                called[name.lower()] = shapes.named((await self._ask(model3d.closest(name), 12)).strip(" .\n").lower())
+        new, unknown = got
+        self._certain = True
+        if unknown:
+            self.rest = []
+            return f"say {quote(f'I cannot make {model3d.a(unknown[0])} in 3D yet. I can make things like a house, a castle, a car, a robot, a dog, a cup or a box.')}\ndone {quote('That one I cannot make.')}"
+        start = self.clock.now()
+        while str(self._front_window()[0] or "").lower().removesuffix(".exe") not in restraint.BROWSERS:
+            if self.clock.now() - start > OPENS_S or self._stopping():
+                return ""
+            await asyncio.sleep(0.05)
+        if not self._only_thinks:
+            voice["scene"], voice["scene n"], voice["scene at"] = new, voice.get("scene n", 0) + 1, time.monotonic()
+        address = model3d.address(new, voice.get("scene n", 0))
+        typed = [f"type {quote(address[i : i + TYPES_AT_ONCE])}" for i in range(0, len(address), TYPES_AT_ONCE)]
+        return "\n".join(["press ctrl+l" if there else "press ctrl+t", *typed, "press return", f"done {quote(f'Here is {model3d.in_words(new)}.')}"])
+
+    async def _on_the_slides(self):
+        """A slide show in PowerPoint or Google Slides."""
+        if not getattr(self.executor.s, "names_clicks", False):
+            return ""
+        show, start = slides.asks(self.task), self.clock.now()
+        opened = re.search(r"(?i)\b(?:power\s?point|slides\.new|google\s+slides)\b", self.did_before)
+        if show is None and not opened and not slides.in_one(*self._front_window()):
+            return ""
+        if show and not show.topic and (opened or slides.in_one(*self._front_window())):
+            show = None  # an empty one is what they want
+        if show and not show.topic:
+            self._certain, self.rest = True, []
+            return f"say {quote('What is it about? Say for example: make a slide show about volcanoes.')}\ndone {quote('Say what it is about.')}"
+        while True:
+            where = slides.in_one(*self._front_window())
+            if where and self.on_screen:
+                if where == "powerpoint" and slides.wants_the_user(self.on_screen):
+                    self._certain, self.rest = True, []
+                    return f"say {quote('PowerPoint first wants you to sign in or accept its licence. That part is yours. Then ask me again.')}\ndone {quote('PowerPoint is waiting for you.')}"
+                if slides.start_button(self.on_screen) or " - " in str(self._front_window()[1] or ""):
+                    break
+            if not (opened or show) or self.clock.now() - start > SLIDES_OPEN_S or self._stopping():
+                break
+            await asyncio.sleep(0.15)
+            await self.read_screen()
+        if not where:
+            if not show or self._stopping():
+                return ""
+            self._certain, self.rest = True, []
+            return f"say {quote('I cannot see PowerPoint or Google Slides. Open it, then ask me again.')}\ndone {quote('No program for slides.')}"
+        if show is None:
+            lines = slides.lines(self.task, where, str(self._front_window()[1] or ""), self.on_screen)
+            self._certain = bool(lines) or self._certain
+            return lines
+        self._certain = True
+        if (button := slides.start_button(self.on_screen)) and where == "powerpoint":
+            return f'click {button[2]} {button[3]} "{restraint.short(button[1])}"\nlook'
+        self._show = (show, where)
+        return slides.LINES
+
+    async def _writes_slides(self, show, where):
+        """The titles first, then slide by slide: its text is asked for while
+        the one before is typed."""
+        if show.one:
+            text = slides.body(await self._ask(slides.points(show, "", show.topic), 160, 8.0))
+            for line in slides.write(where, show.topic[:1].upper() + show.topic[1:], text, False):
+                yield line + "\n"
+            yield f"done {quote('The slide is there.')}\n"
+            return
+        title, under, *others = slides.planned(await self._ask(slides.plan(show), 300, 10.0), show)
+        self._log("slides", titles=[title, *others])
+        coming = asyncio.ensure_future(self._ask(slides.points(show, title, others[0]), 160, 8.0)) if others else None
+        try:
+            for line in slides.write(where, title, under, True):
+                yield line + "\n"
+            for i, name in enumerate(others):
+                text = slides.body(await coming)
+                coming = asyncio.ensure_future(self._ask(slides.points(show, title, others[i + 1]), 160, 8.0)) if i + 1 < len(others) else None
+                if self._stopping():
+                    return
+                for line in slides.write(where, name, text, False):
+                    yield line + "\n"
+        finally:
+            if coming is not None:
+                coming.cancel()
+        mine = " I made up what they say, so check it." if re.search(r"(?i)\b(?:my|our|me|we|us)\b", show.topic) else ""
+        yield f"done {quote(f'Your slide show has {len(others) + 1} slides.{mine} Say start the slide show to see it.')}\n"
+
+    async def _in_the_terminal(self):
+        """The command for what they want of the terminal in front."""
+        if self.confirmed[self._part_from :] or not getattr(self.executor.s, "names_clicks", False):
+            return ""
+        start, opened = self.clock.now(), re.search(rf"(?i)\b(?:open|start|launch)\b.*\b(?:{'|'.join(terminal.NAMES)})\b", self.did_before)
+        while not (there := terminal.is_one((self._front_window()[0] or ""))) and opened and self.clock.now() - start < OPENS_S and not self._stopping():
+            await asyncio.sleep(0.05)  # it was opened a moment ago
+        if not there:
+            return ""
+        if opened and not self._only_thinks:
+            await asyncio.sleep(PROMPT_S)  # its prompt comes a moment after the window
+        said = restraint.bare(self.task).rstrip(" .!?")
+        voice, window = getattr(self.executor.s, "voice", {}), self._front_window()
+        at, was = voice.get("typed command") or (-1000.0, None)
+        if terminal.STOP_IT.fullmatch(said):
+            self._certain = True
+            return 'press ctrl+c\ndone "Stopped it."'
+        if terminal.RUN_IT.fullmatch(said):
+            if time.monotonic() - at > 300 or was != window[0]:
+                return ""
+            self._certain = True
+            if not self._only_thinks:
+                voice.pop("typed command", None)
+            return 'press return\ndone "Ran it."'
+        what = terminal.for_it(self.task)
+        if not what:
+            return ""
+        sh = terminal.shell(*window)
+        command = terminal.common(what, sh) or terminal.dictated(what)
+        if not command and self._on_this_computer():
+            known = voice.setdefault("commands", {})  # worked out while they spoke
+            if (what, sh) not in known:
+                known[what, sh] = terminal.command_of(await self._ask(terminal.question(what, sh), 120, 4.0))
+            command = known[what, sh]
+        self._log("command", said=what[:200], command=command[:200], shell=sh)
+        if not command:
+            return ""
+        self._certain = True
+        if not terminal.runs_at_once(command):
+            self.rest = []  # what comes after it waits as well
+        if windows_deny(command) or windows_asks(command):
+            return f"say {quote('That is a command I do not run by myself. Type it yourself if you are sure: ' + command)}\ndone {quote('Not run.')}"
+        clear = "press escape\n" if sh != "bash" else ""  # what is left on the line
+        if terminal.runs_at_once(command):
+            return f"{clear}type {quote(command)}\npress return\ndone {quote('Ran ' + command)}"
+        if not self._only_thinks:
+            voice["typed command"] = (time.monotonic(), window[0])
+        return f"{clear}type {quote(command)}\nsay {quote('It is typed. Say run it, and it runs.')}\ndone {quote('Typed the command.')}"
+
+    async def _on_its_line(self):
+        """"Click edit for Ben Cole", and every line has an Edit: the lines
+        are put under each other with numbers, and the model reads them."""
+        where, frame = buttons.place(self.task), self.ring.newest()
+        if not where or self.gate.pressed or self.confirmed[self._part_from :] or frame is None or not self._on_this_computer():
+            return ""
+        row, them = buttons.asked(self.task, self.on_screen)
+        if row is not None or not 2 <= len(them) <= MOST_NUMBERS:
+            return ""
+        picture = _decoded(frame.jpeg).convert("RGB")
+        try:
+            reply = await self._reads(icons.SYSTEM, icons.which_line(where), dataclasses.replace(frame, **icons.lines(picture, them)))
+        except TimeoutError:
+            return ""
+        n = re.search(r"\d+", reply)
+        self._log("line", reply=reply[:20], of=len(them))
+        if n is None or not 0 < int(n[0]) <= len(them):
+            return ""
+        row = them[int(n[0]) - 1]
+        return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"'
+
+    def _out_of_full_screen(self):
+        """"Go to the channel" while the video fills the screen: its page is
+        behind it."""
+        title = str(self._front_window()[1] or "")
+        if " - YouTube" not in title or not self.on_screen or self.confirmed[self._part_from :] or any(restraint._BAR.search(r[1]) for r in self.on_screen):
+            return ""
+        return "press escape\nlook" if restraint._CHANNEL.fullmatch(restraint.bare(self.task).rstrip(" .!?")) else ""
+
+    async def _no_sense(self, name):
+        """The model is about to press something that has no word in common
+        with the request: asked by itself whether that helps, it knows."""
+        if f"sense {name}" in self._doubted or not self._on_this_computer() or not self.task.isascii() or restraint.words(name) & restraint.words(self.task):
+            return False
+        reply = await self._ask([("system", CHECKS), ("user", f'The user asked: {restraint.bare(self.task)}\nThe button: "{name[:80]}"')], 3, 1.5)
+        self._log("sense", name=name[:60], reply=reply[:10])
+        self._doubted.add(f"sense {name}")  # it may know better the second time
+        return reply.strip().lower().startswith("no")
+
+    def _which_button(self):
+        """"Click copy", and there are four of them."""
+        if self.gate.pressed or self.confirmed[self._part_from :]:
+            return ""
+        row, them = buttons.asked(self.task, self.on_screen)
+        if row is not None:
+            return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"'
+        if len(them) < 2 or restraint.direct(self.task, self.on_screen) is not None or re.search(r"(?i)\b(?:all|every|each|any)\b", self.task):
+            return ""
+        if len(them) > MOST_NUMBERS or not self.cfg.draw or buttons._BY.fullmatch(restraint.bare(self.task).rstrip(" .!?")):
+            return ""  # the model may see the place they said
+        self._certain, self.rest = True, []
+        if not self._only_thinks:
+            self.executor.s.voice["which"] = (time.monotonic(), them, self._front_window())
+        marks = "\n".join(f"step {i} {r[2]} {r[3]}" for i, r in enumerate(them, 1))
+        return f"{marks}\nsay {quote(f'There are {len(them)}. Say the number.')}\ndone {quote('Say the number.')}"
+
+    def _one_of_those(self):
+        """The number they say, after `_which_button` asked."""
+        voice = getattr(self.executor.s, "voice", None) or {}
+        at, them, window = voice.get("which") or (-1000.0, [], None)
+        if not them or self.confirmed[self._part_from :]:
+            return ""
+        if not self._only_thinks:
+            voice.pop("which", None)
+        if time.monotonic() - at > SAYS_WHICH_S or window != self._front_window():
+            return ""
+        row = buttons.said_which(self.task, them)
+        if row is None:
+            return ""
+        self._certain = True
+        return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"\ndone "Clicked."'
+
+    async def _by_its_picture(self):
+        """A button without a name: the ones there are, enlarged and with
+        numbers on them, and the model says which it is."""
+        s, frame = self.executor.s, self.ring.newest()
+        what, them = buttons.seeks(self.task), list(getattr(s, "nameless", ()))
+        if not what or not them or frame is None or len(them) > MOST_ICONS or self.confirmed[self._part_from :] or not self._on_this_computer():
+            return ""
+        if any(restraint.words(what) & restraint.words(r[1]) for r in self.on_screen if r[0] in restraint._PRESSABLE):
+            return ""
+        picture = _decoded(frame.jpeg).convert("RGB")
+        while len(them) > 1 or them and len(them) == len(getattr(s, "nameless", ())):
+            found = await asyncio.gather(*(self._which_icon(what, picture, frame, g) for g in icons.groups(them)))
+            left = [f for f in found if f is not None]
+            if len(left) == 2 and abs(left[0][1] - left[1][1]) < 20 and re.fullmatch(r"(?i)undo|redo", what):
+                left = [(min if what.lower() == "undo" else max)(left)]  # they look alike, and undo is always the first
+            if not left and icons.shows(what) and len(them) == len(s.nameless):
+                self._certain, self.rest = True, []
+                return f"say {quote(f'I see no {what} button here.')}\ndone {quote('Nothing was pressed.')}"
+            if len(left) == 1:
+                x, y = left[0]
+                self._certain = self._key_asked = True  # once: many of them show nothing when they are pressed
+                return f"click {x} {y}\ndone {quote(f'Clicked {what}.')}"
+            if not left or len(left) == len(them):
+                return ""
+            them = left
+        return ""
+
+    async def _which_icon(self, what, picture, frame, them):
+        try:
+            reply = await self._reads(icons.SYSTEM, icons.question(what, len(them)), dataclasses.replace(frame, **icons.sheet(picture, them)))
+        except TimeoutError:
+            return None
+        n = re.search(r"\d+", reply)
+        self._log("icon", what=what[:40], reply=reply[:20], of=len(them))
+        return them[int(n[0]) - 1] if n and 0 < int(n[0]) <= len(them) else None
+
+    _scroll = None  # the scrolling this step is (brain/scrolling.py)
+
+    def _to_scroll(self):
+        if self.confirmed[self._part_from :] or not self.cfg.named:
+            return False
+        self._scroll = scrolling.parse(self.task) or scrolling.goes_on(self.task, None if self._only_thinks else self._just_scrolled())
+        if self._scroll is not None and self._scroll.on and self.rest:
+            self._scroll = dataclasses.replace(self._scroll, on=False, pages=1.0)  # and then something else
+        return self._scroll is not None
+
+    def _just_scrolled(self):
+        s = self.executor.s
+        last = getattr(s, "last_scroll", None)
+        return last if last and s.clock.now() - last[0] < instant.REPEAT_WINDOW_S else None
+
+    def lines_of(self, planned):
+        if planned.startswith(scrolling.LINES):
+            self._certain = True
+            return self._scrolls(self._scroll)
+        if planned.startswith(slides.LINES):
+            self._certain = True
+            return self._writes_slides(*self._show)
+        return super().lines_of(planned)
+
+    async def _scrolls(self, want):
+        """The wheel turns until what was asked for is reached: so many pages,
+        the end, the thing they named, or a word from the user."""
+        frame = self.ring.newest()
+        x, y, page = frame.width // 2, frame.height // 2, frame.height * instant.PAGE_FRACTION
+        if want.thing:
+            async for line in self._scrolls_to(want, x, y, int(frame.height * 0.6)):
+                yield line
+            return
+        in_page = (self.frontmost_app() or "").lower().removesuffix(".exe") in restraint.BROWSERS
+        step = max(60, round(want.speed * 0.45 / 60) * 60) if in_page else instant.NOTCH_PX  # other programs know whole notches only
+        start = moved_at = self.clock.now()
+        gone, far = 0, page * want.pages if want.pages else math.inf
+        while gone < far and not self._stopping():
+            now = self.clock.now()
+            if now - start > SCROLLS_ON_S:
+                yield f"done {quote('Say keep scrolling to go on.')}\n"
+                return
+            step = int(min(step, far - gone)) or 1
+            before = len(self.confirmed)
+            yield f"scroll {x} {y} 0 {want.way * step}\n"
+            gone += step
+            await self._has_run(before)
+            if self.ring.changed_after(now - 0.5) is not None:
+                moved_at = now
+            elif now - moved_at > END_OF_PAGE_S:
+                yield f"done {quote('That is the end of the page.' if want.down else 'That is the top.')}\n"
+                return
+            await asyncio.sleep(max(0.0, start + gone / want.speed - self.clock.now()))
+        yield f"done {quote('Scrolled.')}\n"
+
+    async def _has_run(self, before):
+        """The line that was just given has been carried out."""
+        start = self.clock.now()
+        while len(self.confirmed) == before and self.clock.now() - start < 1.5 and not self._stopping():
+            await asyncio.sleep(0.01)
+
+    async def _scrolls_to(self, want, x, y, by):
+        """Down the page a window at a time, until the thing they named is in it."""
+        seen, still = None, 0
+        for i in range(SEEKS_WINDOWS):
+            if self._stopping():
+                return
+            if i:
+                now = self.clock.now()
+                before = len(self.confirmed)
+                yield f"scroll {x} {y} 0 {want.way * by}\n"
+                await self._has_run(before)
+                await self.ring.wait_change_after(now, 0.5)
+                await asyncio.sleep(0.15)  # smooth scrolling
+                await self.read_screen()
+            if await self._in_view(want.thing):
+                yield f"done {quote('Here it is.')}\n"
+                return
+            rows, frame = {r[1:] for r in self.on_screen}, self.ring.newest()
+            still = still + 1 if rows == seen and (frame is None or not i or self.ring.changed_after(now) is None) else 0
+            seen = rows
+            if still >= 2:
+                break
+        self.rest = []
+        yield f"say {quote(f'I went through the page and did not see {want.thing}.')}\ndone {quote('It is not here.')}\n"
+
+    async def _in_view(self, thing):
+        """Is it in the window: by the names on the screen, else by the picture."""
+        words = restraint.words(re.sub(r"(?i)\s+(?:section|part|heading|chapter|title|paragraph)$", "", thing))
+        for role, name, *_ in self.on_screen:
+            if words and "link" not in role and role not in ("tab", "document", "window", "taskbar") and len(name.split()) <= len(words) + 6 and words <= restraint.words(name):
+                return True
+        frame = self.ring.newest()
+        if frame is None or not self._on_this_computer():
+            return False
+        try:
+            reply = await self._reads(IN_VIEW, f"Is this in the page, not only as a link in a menu or a list of contents: {thing}?", frame)
+        except TimeoutError:
+            return False
+        self._log("in_view", reply=reply[:40])
+        return reply.strip().lower().startswith("yes")
 
     _went_up = False  # scrolled back up to the video for its buttons
 
@@ -1837,6 +2381,13 @@ class SessionBrain(Brain):
         if self.clock.now() > start and (row := restraint.direct(self.task, self.on_screen)) is not None:
             return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"'
         return ""
+
+    async def _enough(self, result):
+        if self.gate.kept:
+            result.status, result.error = "stuck", self.gate.kept
+            self.rest = []
+            return True
+        return await super()._enough(result)
 
     async def not_taken(self):
         """A link on a page that opened a moment ago can be there before it
@@ -1947,7 +2498,7 @@ class SessionBrain(Brain):
         elif cmd.verb == "press" and "return" in keys:
             self._submitted |= not self._in_mail() or bool({"control", "cmd"} & set(keys))
             sent = self._typed_in in ("field", "combobox") and not (self._in_mail() and restraint.ONE_VALUE.search(self._filled[1]))
-            self._opening = sent or self._launched is not None or self._in_start
+            self._opening = (sent or self._launched is not None or self._in_start) and not slides.in_one(*self._front_window())
             if sent:
                 self._leaves(2.5 if restraint._BAR.search(self._filled[1]) else 1.2)
         elif cmd.verb == "press" and self._last_line in ("press+option+f4", "press+f4+option"):
@@ -1996,7 +2547,85 @@ class SessionBrain(Brain):
             return True
         return self._focus_role == "document" and self._focus_app not in restraint.BROWSERS | LAUNCHERS
 
+    _first = None  # the screen when this step began (`outcome` compares with it)
+    _proved = None  # whether that has come true already, where `_settle` found out
+
+    async def _proof(self, want):
+        """Whether what was asked for is so now (brain/outcome.py), looked at
+        until it is or its time is up. None: this screen cannot tell."""
+        s, start, got = self.executor.s, self.clock.now(), None
+        while not self._stopping():
+            self.on_screen = restraint.tidy(await s.seen())
+            self.switches = dict(getattr(s, "seen_on", {}))
+            got = outcome.shows(want, self._screen(), self._first)
+            if got is False and want.kind == "searched" and self._last_dispatch_t is not None and await self.ring.wait_change_after(self._last_dispatch_t, 0.01, client_t=self._last_dispatch_client_t):
+                got = None  # the names are the same, but the picture is not
+                break
+            if got or self.clock.now() - start > (want.wait_s if got is False else min(want.wait_s, 1.0)):
+                break
+            await asyncio.sleep(0.08)
+        self._log("proof", want=want.kind, came_true=got, ms=round((self.clock.now() - start) * 1000))
+        return got
+
+    def _wanted(self):
+        if self._first is None or self.cfg.dry_run or not getattr(self.executor.s, "names_clicks", False):
+            return None
+        return outcome.want(self.task, self._first) or outcome.after(self.confirmed[self._part_from :], self._first)
+
+    async def _run(self, task):
+        """A step that says it is done is looked at: is it so? If not, it is
+        done once more from the screen as it is now; and if that does not help
+        either, the user hears that it did not work instead of "done"."""
+        self._first = self._proved = None
+        result = await super()._run(task)
+        for again in (True, False):
+            if result.status != "done" or self.killswitch.stopped or (want := self._wanted()) is None:
+                break
+            came_true = self._proved if self._proved is not None else await self._proof(want)
+            if came_true is not False or self.killswitch.stopped:
+                break
+            if not want.again and self.rest:
+                # A sound that stayed on is no reason to drop what they asked for after it.
+                result.summary = f"I tried it, but {want.failed}"
+                break
+            if not again or not want.again:
+                result.status, result.error = "unverified", f"I tried it{' twice' if want.again else ''}, but {want.failed}"
+                self.rest = []
+                break
+            self._log("once_more", want=want.kind)
+            self._begin_again()
+            turns, commands, self._first, self._proved = result.turns, result.commands, None, None
+            result = await super()._run(task)
+            result.turns, result.commands = result.turns + turns, result.commands + commands
+        return result
+
+    def _begin_again(self):
+        """The same step from the start: what it pressed before is no reason
+        not to press it now."""
+        did, went, self.gate.all_pressed = self.did_before, self._went, []
+        self.next_part()
+        self.did_before, self._went = did, went
+
+    async def _menu_is_there(self):
+        """A press in a page with a video, that has more to come: the picture
+        never stands still there, but the names on it do."""
+        before, start = self._on_page(self.on_screen), self.clock.now()
+        while self.clock.now() - start < MENU_WAIT_S and not self._stopping():
+            rows = self._on_page(restraint.tidy(await self.executor.s.seen()))
+            if rows != before:
+                break
+            await asyncio.sleep(0.05)
+
     async def _settle(self):
+        if self._planned and self._last_line == "click" and self._done_summary is None and sites.is_playing(self._screen()):
+            await self._menu_is_there()
+            self._last_mutating_cmd = None
+            return False
+        if self._done_summary is not None and self._proved is None and not self.arriving() and (want := self._wanted()) is not None:
+            self._proved = await self._proof(want)
+            if self._proved is not None:
+                self._last_mutating_cmd = None
+                return False  # `_run` goes by that
         if self._new_line() or self._certain and self._done_summary is not None and plans.leaves_no_trace(self.task):
             return False
         voice = getattr(self.executor.s, "voice", None)
@@ -2129,7 +2758,23 @@ class SessionBrain(Brain):
         elif cmd.verb in ("click", "double") and a.get("name"):
             if restraint.plain(a["name"]) in ("minimize", "minimise"):
                 s.voice["minimized"] = (self.frontmost_app() or "").lower().removesuffix(".exe")
-            if row := restraint.place(self.on_screen, a["name"], (a["x"], a["y"])):
+            row = restraint.place(self.on_screen, a["name"], (a["x"], a["y"]))
+            if not self._certain and not self.gate.pressed and restraint.one_step(self.task) and (them := buttons.asked(self.task, self.on_screen)[1]) and row not in them:
+                # "Copy code" for "click the copy button next to ...": a Copy is there.
+                row = min(them, key=lambda r: math.hypot(r[2] - a["x"], r[3] - a["y"]))
+                if (far := math.hypot(row[2] - a["x"], row[3] - a["y"]) > 80) and "another button" in self._doubted:
+                    row = restraint.place(self.on_screen, a["name"], (a["x"], a["y"]))  # it stays with it
+                elif far and len(them) > 1:
+                    self._doubted.add("another button")
+                    self._cut(cmd, "that is another button")
+                    self.feedback.append(f'Not clicked: the user wants "{row[1][:60]}", not "{a["name"][:60]}". There are {len(them)} of them: take the one they mean.')
+                    return []
+                a["name"] = restraint.short(row[1]) if row else a["name"]
+            if row and not self._certain and not self._planned and row[0] in restraint._PRESSABLE and await self._no_sense(row[1]):
+                self._cut(cmd, "that button does something else")
+                self.feedback.append(f'Not clicked: "{row[1][:60]}" does something else than the user asked. Take another one from the list, or scroll to find it.')
+                return []
+            if row:
                 if restraint.starts_a_search(row, self.task) and not any(c.startswith("type ") for c in self.confirmed[self._part_from :]):
                     # Nothing is typed yet: the box is meant, not the button beside it.
                     row = next((r for r in self.on_screen if r[0] in ("field", "combobox") and restraint.plain(r[1]).startswith("search")), row)
@@ -2148,6 +2793,8 @@ class SessionBrain(Brain):
             if later or (row is None and self.on_screen and a["name"] not in self._doubted):
                 under = await s.under(at=(a["x"], a["y"]), name=a["name"])
                 there = restraint.words((under or {}).get("name"))
+                if under and not later and not there and under.get("role") in restraint._PRESSABLE:
+                    return []  # a button without a name, where the picture shows it
                 if under and not later and not under.get("at") and not there & restraint.words(a["name"]) and self._seeks(a["name"]):
                     self._doubted.add(f"below {a['name']}")
                     self._sought, self._planned = (a["name"], None, 0, 0), True
@@ -2498,7 +3145,7 @@ class SessionBrain(Brain):
         may still be talking (brain/ahead.py). None when no model is needed
         or there is nothing to look at yet. This brain is for that only."""
         self._only_thinks = True
-        self.task = self.parts(await self.as_they_mean(task))[0]
+        self.task = self.parts(await self._in_steps(await self.as_they_mean(task)))[0]
         self._doubted = set()
         if self.ring.newest() is None or draw.asks_to_draw(self.task):
             return None
@@ -2514,7 +3161,7 @@ class SessionBrain(Brain):
     async def run(self, task):
         try:
             await self._until_it_is_there()
-            result = await super().run(await self.as_they_mean(task))
+            result = await super().run(await self._in_steps(await self.as_they_mean(task)))
             result.nothing_ran = not any("(ok" in c and not c.startswith(("look", "wait")) for c in self.confirmed)
         finally:
             _decoded.cache_clear()  # no screenshot outlives its task

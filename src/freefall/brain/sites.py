@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 
 from ..commands import quote
-from . import restraint
+from . import restraint, scrolling
 
 _NEAR = 14  # what belongs to a line of a list is at its height
 
@@ -21,7 +21,7 @@ def _clicks(s) -> list[str]:
     return [line for line in s.ran if line.startswith("click ")]
 
 
-def _is_playing(s) -> bool:
+def is_playing(s) -> bool:
     return re.search(r"\byoutube\b", s.title, re.I) is not None and any(r[0] == "button" and re.match(r"(?:full ?screen|exit full ?screen|theater mode|play|pause)\b", restraint.plain(r[1])) for r in s.rows)
 
 
@@ -31,10 +31,13 @@ _QUALITY = re.compile(
 )
 
 
+_ABOUT_QUALITY = re.compile(r"(?i)\b(?:quality|resolution|definition|hd|4\s?k|\d{3,4}\s?p?)\b")
+
+
 def _quality(said: str, s) -> str:
     """The gear of the player, Quality, and the one they want."""
     m = _QUALITY.fullmatch(said)
-    if m is None or not _is_playing(s) or not re.search(r"(?i)\b(?:quality|resolution|definition|hd|4\s?k|\d{3,4}\s?p?)\b", said):
+    if m is None or not is_playing(s) or not _ABOUT_QUALITY.search(said):
         return ""
     sizes = {}
     for r in s.rows:
@@ -264,7 +267,7 @@ def _youtube(said: str, s) -> str:
     if _A_COMMENT.fullmatch(said):
         out = _to_comments(s)
         return out if out.endswith("look") else ""  # read from the picture, once they are there
-    if not _is_playing(s) or s.ran:
+    if not is_playing(s) or s.ran:
         return ""
     if _WHAT_NEXT.fullmatch(said) and not s.ran and (beside := restraint.videos(s.rows)):
         name = re.sub(r"\s*,?\s*\d+ (?:hours?|minutes?|seconds?)\b.*$", "", beside[0][1]).strip()
@@ -342,7 +345,7 @@ def _newest(m: re.Match, s) -> str:
     if there is None:
         if s.ran:
             return "wait"
-        row = restraint.direct("open the channel", s.rows) if _is_playing(s) or m["whose"].lower() != "the" else None
+        row = restraint.direct("open the channel", s.rows) if is_playing(s) or m["whose"].lower() != "the" else None
         return f'click {row[2]} {row[3]} "{restraint.short(row[1])}"\nlook' if row is not None else 'answer "I cannot tell from here which one is the newest."'
     if not any(line.startswith("click") and restraint.plain(restraint.short(there[1])) in restraint.plain(line) for line in s.ran):
         return f'click {there[2]} {there[3]} "{there[1]}"\nlook'
@@ -571,26 +574,13 @@ def _sort(m: re.Match, s) -> str:
     return "wait" if menu and not s.waited else f"say {quote('I see nothing on this page to sort it with.')}\ndone {quote('Nothing was changed.')}"
 
 
-_SCROLLING = re.compile(
-    r"(?:(?:just\s+)?(?:keep|carry\s+on|go\s+on)\s+(?:on\s+)?scrolling|(?:auto\W?)?scroll)(?:\s+(?P<slow>slowly|gently|nice\s+and\s+slow(?:ly)?))?(?:\s+(?P<way>up|down))?(?:\s+(?:the|this)\s+page)?(?:\s+(?:(?P<slow2>slowly|gently|slower)|(?P<fast>faster|quickly|fast)))?"
-    r"(?P<until>\s+(?:(?:and\s+)?(?:don'?t|do\s+not)\s+stop\s+)?(?:until|till|unless)\s+i\s+(?:say|tell\s+you\s+to)\s+(?:to\s+)?stop|\s+(?:by\s+itself|on\s+its\s+own|automatically))?", re.I
-)
-
-
-def _keep_scrolling(m: re.Match) -> str:
-    """Down the page at the speed of reading, until they say stop."""
-    slow = m["slow"] or m["slow2"]
-    step = (220 if slow else 640 if m["fast"] else 380) * (-1 if (m["way"] or "").lower() == "up" else 1)
-    return "\n".join([f"scroll 500 500 0 {step}\nwait 1600"] * 40) + f"\ndone {quote('Say keep scrolling to go on.')}"
-
-
 _PACE = re.compile(r"(?:(?:go|scroll|do\s+it|make\s+it|a\s+(?:little\s+)?bit|a\s+little|much|even|that's\s+too|too|not\s+so|please)\s+)*(?:(?P<slower>slower|slow\s+down|fast)|(?P<faster>faster|speed\s+(?:it\s+)?up|quicker|slow))(?:\s+(?:please|down|a\s+(?:little\s+)?bit))*", re.I)
 
 
 def scrolls_on(task: str) -> bool:
     """The task that runs is only "keep scrolling": whatever they say next
     ends it, so it is not for its next turn."""
-    return (m := _SCROLLING.fullmatch(restraint.bare(task or "").rstrip(" .!?"))) is not None and bool(m["until"] or m["slow"] or m["slow2"] or m["fast"] or re.match(r"(?i)(?:just\s+)?(?:keep|carry|go|auto)", restraint.bare(task)))
+    return scrolling.parse(task) is not None or bool(scrolling.goes_on(task, (0, 0, 1)))
 
 
 def at_a_new_pace(task: str, said: str) -> str:
@@ -621,8 +611,6 @@ def _by_views(m: re.Match, found: list) -> str:
 def _on_the_page(said: str, s) -> str:
     if (m := _SORT.fullmatch(said)) and not s.mail:
         return _sort(m, s)
-    if not s.ran and scrolls_on(said):
-        return _keep_scrolling(_SCROLLING.fullmatch(said))
     if _SIGN_OUT.fullmatch(said):
         return _sign_out(s)
     if _CLEAR_BOX.fullmatch(said) and not s.ran:

@@ -145,7 +145,7 @@ def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
     assert instant.plan(more, 200, 100) == ["scroll 100 50 0 180"]
     assert instant.plan(again, 200, 100) == ["scroll 100 50 0 360"]
     assert instant.match("again", last_scroll=last, now=115.1) is None
-    assert instant.match("keep going", last_scroll=(0, 0, -120), now=3).dy == -120
+    assert instant.match("keep going", last_scroll=(0, 0, -120), now=3) is None  # not once more: on and on (brain/scrolling.py)
     # Half of a one-line scroll is still one line, same direction.
     assert instant.plan(instant.match("a bit more", last_scroll=(0, 0, -40), now=1), 10, 10) == ["scroll 5 5 0 -40"]
 

@@ -22,7 +22,7 @@ from datetime import datetime
 from ..commands import quote
 from ..instant import spoken_marks
 from ..open_links import instant_link
-from . import chords, clocks, restraint, sites, when, wordings
+from . import chords, clocks, restraint, scrolling, sites, slides, when, wordings
 from .restraint import Shown, bare, plain
 
 # ------------------------------------------------------------------ the parts
@@ -749,6 +749,10 @@ def parts(task: str) -> list[str]:
     """The requests in a request, in order; [task] when it is one, or when it
     cannot be told apart for sure."""
     whole = " ".join((task or "").split())
+    if (cut := slides.cut(whole)) is not None:
+        return [step for part in cut for step in ([part] if slides.asks(part) else parts(part))]
+    if scrolling.parse(whole) is not None:
+        return [task]
     if whole.isascii() and (short := _talked_round(whole)) != whole:
         task = whole = short
     if (theirs := _whose(whole)) != whole:
@@ -762,11 +766,17 @@ def parts(task: str) -> list[str]:
     for i, (a, b) in enumerate(zip(steps, steps[1:])):
         if (m := _SAME_AGAIN.fullmatch(bare(b))) and (n := _SOUGHT.fullmatch(bare(a))):
             steps[i + 1] = f"search {(m['a'] or m['b']).lower()} for {n['q']}"
+    for i, (a, b) in enumerate(zip(steps, steps[1:])):  # "find a video about volcanoes, play it": the first one, not an advert's "Watch"
+        if _PLAY_WHAT_I_FOUND.fullmatch(bare(b).rstrip(" .!?")) and _A_VIDEO_IS_SOUGHT.search(bare(a)):
+            steps[i + 1] = "play the first video"
     for i, (a, b) in enumerate(zip(steps, steps[1:])):
         if (m := _A_FOLDER_CALLED.fullmatch(bare(a).rstrip(" .!"))) and (n := _PUT_IN_IT.fullmatch(bare(b).rstrip(" .!"))):
             return [*steps[: i + 1], *parts(f"move {n['what']} to the {m['name'].strip(' .,')} folder"), *steps[i + 2 :]]
     return steps
 
+
+_A_VIDEO_IS_SOUGHT = re.compile(r"^(?:find|get|look|search)\b.*\b(?:videos?|clips?|youtube)\b", re.I)
+_PLAY_WHAT_I_FOUND = re.compile(r"(?:play|watch|open|start|put\s+on|click(?:\s+on)?)\s+(?:it|one|that(?:\s+(?:one|video))?|the\s+(?:video|result))", re.I)
 
 # The last of several things, after a remark that starts with no verb.
 _AND_SEND_IT = re.compile(r"(?P<first>.+?)\s*[,.;]?\s+(?:and\s+then|and|then)\s+(?P<do>send\s+it(?:\s+(?:off|away|now))*|save\s+(?:it|this)|print\s+it)[.!]*", re.I | re.S)
@@ -859,6 +869,7 @@ def _parts(task: str, whole: str) -> list[str]:
         if (m := _AND_SEND_IT.fullmatch(said)) and not _MESSAGE.search(said) and not _WRITING.search(said) and not re.search(r"\bwrite\b|\bemail\b", said, re.I):
             return [m["first"], m["do"]]
         return [task]
+    out = [re.sub(r"(?i)(?:[\s,]+(?:and|then|after\s+that))+$", "", part) or part for part in out]  # "make it full screen and then after that ..."
     return [step for part in map(without_stays, out) for step in _two_in_one(part.rstrip(" .!?")) or [part]]
 
 
@@ -928,18 +939,21 @@ APPS: dict[str, tuple[str, ...]] = {
     "obs": ("obs64",), "vlc": ("vlc",), "blender": ("blender",), "photoshop": ("photoshop",), "visual studio code": ("code",),
     "vs code": ("code",), "itunes": ("itunes",), "minecraft": ("minecraft", "javaw"), "roblox": ("robloxplayerbeta",),
     "claude": ("claude",), "chatgpt": ("chatgpt",), "epic games": ("epicgameslauncher",), "clipchamp": ("clipchamp",),
+    "powershell": ("windowsterminal", "powershell", "pwsh"), "windows powershell": ("windowsterminal", "powershell"), "terminal": ("windowsterminal",),
+    "windows terminal": ("windowsterminal",), "command prompt": ("windowsterminal", "cmd"),
 }  # fmt: skip
 _CALLED = {"bin": "recycle bin", "trash": "recycle bin", "trash can": "recycle bin", "rubbish bin": "recycle bin", "recycling bin": "recycle bin",
            "power point": "powerpoint", "files": "file explorer", "my files": "file explorer", "windows settings": "settings",
            "the settings": "settings", "computer settings": "settings", "system settings": "settings", "vscode": "vs code",
            "explorer": "file explorer", "browser": "chrome", "my browser": "chrome", "web browser": "chrome", "calc": "calculator",
-           "the browser": "chrome", "internet": "chrome", "the internet": "chrome", "note pad": "notepad", "google": "google"}  # fmt: skip
+           "the browser": "chrome", "internet": "chrome", "the internet": "chrome", "note pad": "notepad", "google": "google",
+           "power shell": "powershell", "cmd": "command prompt", "command line": "terminal", "console": "terminal"}  # fmt: skip
 
 _IN_BROWSER = re.compile(r"\s+(?:in|on|using|with)\s+(?:(?:my|the|a|google)\s+)?(?:browser|chrome|google chrome|edge|firefox|internet|web)\b", re.I)
 _NEW_TAB = re.compile(r"\s+in\s+(?:a|another)(?:\s+new)?\s+tab\b", re.I)
 _BACK_TO = re.compile(r"(?:go\s+back|switch(?:\s+back)?|change|jump(?:\s+back)?|flip|return|get\s+back)\s+(?:over\s+)?to\s+(.+)", re.I)
 _GO_TO = re.compile(
-    r"(?:(?:go|get|hop|jump|head|navigate|browse)(?:\s+over)?\s+(?:to|onto|on\s+to|on)|(?:take|bring|get)\s+me\s+(?:over\s+)?to|visit|pull\s+up|bring\s+up|load)\s+(.+)", re.I
+    r"(?:(?:go|get|hop|jump|head|navigate|browse)(?:\s+over)?\s+(?:to|onto|on\s+to|on|into|in\s+to)|(?:take|bring|get)\s+me\s+(?:over\s+)?to|visit|pull\s+up|bring\s+up|load)\s+(.+)", re.I
 )
 _OPEN = re.compile(r"(?:open(?:\s+up)?|launch|start(?:\s+up)?|run|bring\s+up|pull\s+up|show\s+me)\s+(.+)", re.I)
 _TRIM = re.compile(r"^(?:the|my|a)\s+|\s+(?:app|application|program|website|web\s*site|site|home\s*page|page|window)$", re.I)
@@ -1189,15 +1203,20 @@ def _bring(name: str, s: Screen) -> list[str]:
     """The lines that put an app in front: its button on the taskbar when it
     has a window, else its name in the Start menu."""
     wanted = {"edge": "microsoft edge", "chrome": "google chrome", "msedge": "microsoft edge", "code": "visual studio code"}.get(name, name)
+    fits = []
     for role, label, x, y in s.rows:
         m = _BUTTON.fullmatch(label) if role == "taskbar" else None
         if m is None:
             continue
         own = plain(m[1])
         if own in (plain(wanted), plain(name)) or own.startswith(plain(name) + " ") or own.endswith(" " + plain(name)):
-            click = f'click {x} {y} "{label}"'
-            # Of several windows, Ctrl with the click brings the one used last.
-            return [click] if (m[2] or "1") == "1" else ["hold ctrl", click, "release ctrl"]
+            fits.append((m[2], f'click {x} {y} "{label}"'))
+    if fits:
+        # A Chrome with profiles has its window under a button of its own
+        # ("Work - Chrome - 1 running window"); the plain icon starts another.
+        open_, click = next((f for f in fits if f[0]), fits[0])
+        # Of several windows, Ctrl with the click brings the one used last.
+        return [click] if (open_ or "1") == "1" else ["hold ctrl", click, "release ctrl"]
     return ["press win", f"type {quote(wanted if name in ('msedge', 'edge') else name)}", "press return"]
 
 
@@ -1957,6 +1976,8 @@ def _full_screen(said: str, s: Screen) -> str:
     row = next((r for r in s.rows if r[0] == "button" and plain(r[1]).replace("fullscreen", "full screen").startswith(wanted)), None)
     if row is not None:
         return f'click {row[2]} {row[3]} "{row[1]}"\n' + _done("Full screen." if not out else "Left full screen.")
+    if not out and s.app and s.app.lower() not in restraint.BROWSERS and s.app.lower() != "explorer" and not s.ran and len(s.rows) > 3 and not any(plain(r[1]).startswith(("full", "enter full")) for r in s.rows):
+        return "press win+up\n" + _done("It is as big as it goes.")  # Calculator has no full screen
     return "press escape\n" + _done("Left full screen.") if out else ""
 
 
@@ -2585,6 +2606,24 @@ def _close_some(said: str, s: Screen, tabs: list[Shown]) -> str:
     return f"click {away[-1][2]} {away[-1][3]} middle\nlook"
 
 
+_OTHER_NAMES = ((re.compile(r"(?i)\b(?:kosel|kotel|wailing\s+wall)\b"), "western wall"), (re.compile(r"(?i)\bearth\s+cam\b"), "earthcam"))
+
+
+def _nearest_tab(which: str, tabs: list) -> list:
+    """"The EarthCam Kosel live YouTube tab" is "EarthCam Live: Western Wall
+    - YouTube": the one tab that has most of those words. Only to go there,
+    never to close one."""
+    for other, name in _OTHER_NAMES:
+        which = other.sub(name, which)
+    wanted = restraint.words(which)
+    if not wanted:
+        return []
+    ranked = sorted(((len(wanted & restraint.words(r[1])), i) for i, r in enumerate(tabs)), reverse=True)
+    best = ranked[0][0]
+    alone = len(ranked) < 2 or ranked[1][0] < best
+    return [tabs[ranked[0][1]]] if alone and best * 2 >= len(wanted) and best else []
+
+
 def _close_tabs(said: str, s: Screen) -> str:
     """One tab by its name, or all but one: each is brought to the front and closed."""
     if s.in_browser and (some := _close_some(said, s, [r for r in s.rows if r[0] == "tab" and r[3] < 60])):
@@ -2599,7 +2638,7 @@ def _close_tabs(said: str, s: Screen) -> str:
         there = [r for r in s.rows if r[0] in ("tab", "link", "button") and r[3] >= 60 and plain(r[1]) == plain(to["which"])]
         if len(there) == 1 and not any(restraint.words(to["which"]) <= restraint.words(r[1]) for r in tabs):  # "the Videos tab" of a channel
             return f'click {there[0][2]} {there[0][3]} "{there[0][1]}"\n' + _done(f"Opened {there[0][1][:40]}.")
-        fits = [r for r in tabs if restraint.words(to["which"]) and restraint.words(to["which"]) <= restraint.words(r[1])] or _of_kind(to["which"], tabs)
+        fits = [r for r in tabs if restraint.words(to["which"]) and restraint.words(to["which"]) <= restraint.words(r[1])] or _of_kind(to["which"], tabs) or _nearest_tab(to["which"], tabs)
         return f'click {fits[0][2]} {fits[0][3]} "{restraint.short(fits[0][1])}"\n' + _done(f"Went to {fits[0][1][:40]}.") if fits else ""
     if one:
         fits = [r for r in tabs if restraint.words(one["which"]) and restraint.words(one["which"]) <= restraint.words(r[1])] or _of_kind(one["which"], tabs)

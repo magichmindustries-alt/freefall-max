@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
+from websockets.exceptions import ConnectionClosed
 
 from .. import draw, instant
 from ..app_notes import AppNotes
@@ -26,7 +27,7 @@ from ..audio import attention
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_short_command, is_stop, louder, spoken_answer
-from ..brain import BrainConfig, chords, game, plans, restraint, rewrite, sites, when, wordings
+from ..brain import BrainConfig, buttons, chords, game, model3d, plans, restraint, rewrite, sites, slides, terminal, when, wordings
 from ..brain.ahead import Ahead, AheadProvider
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
@@ -50,7 +51,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore, _clean_text
 from ..types import Frame
-from .dispatch import CALCULATORS, DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import CALCULATORS, SAYS_WHICH_S, DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import reminders, routines
 
 HEADER = struct.Struct(">BdI")
@@ -71,6 +72,7 @@ AHEAD_WAIT_S = 0.6  # waited longer for the early reply, it is quicker to ask ag
 HANGING_PAUSE_MS = 2500  # quiet to wait for the rest of "search for ..."
 SOON_BYTES = 24000 * 2 * 3 // 10  # 0.3 s more quiet before "close the tab", which may go on, starts
 SEEN_WAIT_S = 1.8  # most pages take 0.1 s, the longest about 0.7; after this the picture alone must do
+LONG_JOB = 8  # times `max_seconds`: a request of many steps, a presentation
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
@@ -242,6 +244,8 @@ def failure_message(result) -> str:
             "Stopped: every planned line was refused for several turns, so nothing ran "
             "(for example a system shortcut, which Background and Private mode never send)"
         )
+    elif result.status == "stuck" and re.search(r"\bstays? open\b|not to be touched", reason):
+        text = "Not done: " + reason
     elif result.status == "stuck" and getattr(result, "nothing_ran", False):
         text = "I do not see that here, so nothing was done"
     elif result.status == "stuck":
@@ -250,7 +254,7 @@ def failure_message(result) -> str:
         text = "Stopped: the same actions kept repeating without progress"
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
-    elif reason.startswith("I tried it twice"):
+    elif reason.startswith("I tried it"):
         text = reason
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
@@ -938,7 +942,8 @@ class Session:
             await asyncio.wait({heard})
         if (next_up := self._next_up) is not None:
             await asyncio.wait({next_up})
-        await self.emit("speech.done")
+        with suppress(ConnectionClosed):  # the app has gone meanwhile
+            await self.emit("speech.done")
 
     async def _do_next(self, text: str) -> None:
         """Said while a task runs that takes no words in: the one before it
@@ -1125,6 +1130,9 @@ class Session:
             return True
         if self.planning is not None and sites.scrolls_on(self.planning.task) and sites.at_a_new_pace(self.planning.task, text) != text:
             return True  # "slower"
+        at, them, _ = self.voice.get("which") or (-1000.0, [], None)
+        if them and now - at < SAYS_WHICH_S and buttons.said_which(attention.without_name(text), them) is not None:
+            return True  # "two", after "there are four, say the number"
         if attention.to_one_of_us(text):
             return False  # "Dad, what time is the football on?"
         if attention.from_a_video(text):
@@ -1133,6 +1141,8 @@ class Session:
             await self._early_screen()  # what is in front now
             if game.is_game(self.state.get("frontmost_app"), str(self.state.get("window_title") or "")):
                 return True  # "jump", with Minecraft in front
+        if await self.about_the_work(attention.without_name(text)):
+            return True
         follow_up = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
         if follow_up is not None and follow_up.kind == "repeat":
             # "Again", "a little more": only within 15 s of a scroll that
@@ -1171,6 +1181,21 @@ class Session:
             return False
         p = next((a.probability for a in answers if a.probability is not None), None)
         return p is not None and p >= 0.5
+
+    async def about_the_work(self, text: str) -> bool:
+        """Words that belong to what is in front: "list the files" with a
+        terminal there, "make the roof red" with a 3D model."""
+        said, scene = restraint.bare(text).rstrip(" .!?"), self.voice.get("scene")
+        if terminal.asks(said) or model3d.asks(said) or slides.asks(said):
+            return True
+        command = terminal.common(said, "powershell") or terminal.dictated(said) or terminal.RUN_IT.fullmatch(said) and time.monotonic() - self.voice.get("typed command", (-1000.0,))[0] < 300 or terminal.STOP_IT.fullmatch(said)
+        slide = slides.lines(said, "powerpoint", "", [])
+        model = scene and (model3d.changed(said, scene) or model3d.turns(said) or model3d.saves(said))
+        if not (command or slide or model):
+            return False
+        await self._early_screen()
+        app, title = str(self.state.get("frontmost_app") or ""), str(self.state.get("window_title") or "")
+        return bool(command and terminal.is_one(app) or slide and slides.in_one(app, title) or model and (model3d.in_front(title) or time.monotonic() - self.voice.get("scene at", -1000.0) < model3d.LOADS_S))
 
     async def for_the_list(self, said: str) -> bool:
         """The note in front is a list, and this is about what is on it."""
@@ -1887,7 +1912,8 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            # Each step of a long request has `max_seconds` of its own (loop.py).
+            async with asyncio.timeout(self.cfg.max_seconds * (LONG_JOB if self.names_clicks else 1)):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -2484,7 +2510,7 @@ class Session:
         reply = await self.request(key, "ax.query", SEEN_WAIT_S, query_id=key, seen=True)
         rows = reply.get("seen") if isinstance(reply, dict) else None
         out = []
-        self.seen_on = {}
+        self.seen_on, self.nameless = {}, []
         for r in rows[:400] if isinstance(rows, list) else ():
             if not (isinstance(r, dict) and type(r.get("x")) is int and type(r.get("y")) is int):
                 continue
@@ -2493,6 +2519,8 @@ class Session:
                 out.append(((_clean_text(r.get("role")) or "")[:20], name, r["x"], r["y"]))
                 if type(r.get("on")) is bool:
                     self.seen_on[(r["x"], r["y"])] = r["on"]
+            elif r.get("role") in ("button", "link", "menuitem", "switch", "checkbox", "tab"):
+                self.nameless.append((r["x"], r["y"]))  # a picture and nothing else
         return out
 
     async def ax_query(self):

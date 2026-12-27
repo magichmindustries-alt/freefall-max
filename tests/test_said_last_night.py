@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 import pytest
 
-from freefall.brain import clocks, plainly, plans, restraint, rewrite, units, wordings
+from freefall.brain import clocks, plainly, plans, restraint, rewrite, scrolling, units, wordings
 from freefall.brain.plans import WAIT, Screen, lines
 
 VIDEO = Screen(
@@ -159,9 +159,8 @@ def test_a_shop_sorts_its_own_list():
 
 
 def test_it_keeps_scrolling_until_they_say_stop():
-    steps = lines("keep scrolling until i say stop", SHOP).split("\n")
-    assert steps[:2] == ["scroll 500 500 0 380", "wait 1600"] and len(steps) == 81
-    assert lines("scroll down", SHOP) == ""
+    assert scrolling.parse("keep scrolling until i say stop").on
+    assert lines("scroll down", SHOP) == "" and scrolling.parse("scroll down") is None
 
 
 def test_the_most_views():

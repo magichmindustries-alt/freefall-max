@@ -346,6 +346,8 @@ impl WinAx {
                 UIA_ControlTypePropertyId,
                 UIA_BoundingRectanglePropertyId,
                 UIA_ToggleToggleStatePropertyId,
+                UIA_HelpTextPropertyId,
+                UIA_AutomationIdPropertyId,
             ] {
                 cache.AddProperty(id)?;
             }
@@ -353,8 +355,13 @@ impl WinAx {
             let all = root.FindAllBuildCache(TreeScope_Descendants, &both, &cache)?;
             for i in 0..all.Length()?.min(MOST) {
                 let Ok(e) = all.GetElement(i) else { continue };
-                let name = e.CachedName().map(|n| n.to_string()).unwrap_or_default();
+                let mut name = e.CachedName().map(|n| n.to_string()).unwrap_or_default();
                 let kind = e.CachedControlType().map(|c| c.0).unwrap_or_default();
+                if name.trim().is_empty() {
+                    let help = e.CachedHelpText().map(|n| n.to_string()).unwrap_or_default();
+                    let id = e.CachedAutomationId().map(|n| n.to_string()).unwrap_or_default();
+                    name = uia::other_name(&help, &id);
+                }
                 let Some(role) = uia::listed(kind, &name, app) else {
                     continue;
                 };

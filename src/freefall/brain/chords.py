@@ -692,6 +692,12 @@ _VIEW = re.compile(
 _NEW_FOLDER = re.compile(
     r"(?:make|create|add|start|put|give\s+me|i\s+(?:need|want|would\s+like)|i'd\s+like)\s+(?:me\s+)?(?:an?\s+|another\s+)?(?:new\s+)?folder(?:\s+(?:here|in\s+here|in\s+this\s+folder))?(?:\s*,?\s+(?:(?:and\s+)?(?:called|named|call\s+it|name\s+it)|for)\s+(?P<name>\S.*?))?(?:\s+(?:here|in\s+here))?|new\s+folder(?:\s*,?\s+(?:called\s+|named\s+|call\s+it\s+)(?P<name2>\S.*))?", re.I
 )
+
+
+def new_folder(said: str) -> bool:
+    return _NEW_FOLDER.fullmatch(restraint.bare(said).rstrip(" .!?")) is not None
+
+
 _THROW = re.compile(rf"(?:delete|remove|trash|bin|throw\s+(?:away|out)|get\s+rid\s+of)\s+(?:(?P<it>{_IT})|(?:the\s+|my\s+)?(?:(?:file|folder)\s+(?:called\s+)?)?(?P<what>\S.*?)(?:\s+(?:file|folder))?)", re.I)
 _THROW_ALL = re.compile(r"(?:delete|remove|trash|bin|throw\s+(?:away|out)|get\s+rid\s+of|empty|clear)\s+(?:everything|it\s+all|(?:all|every)(?:\s+(?:of\s+)?(?:the|these|my|single))*(?:\s+files?)?|(?:this|the)\s+folder)(?:\s+(?:in|from)\s+(?:here|(?:this|the|my)\s+(?:\w+\s+)?folder))?", re.I)
 _TAKE = re.compile(rf"(?P<do>copy|cut|select)\s+(?:(?P<it>{_IT})|(?:the\s+|my\s+)?(?:(?:file|folder)\s+(?:called\s+)?)?(?P<what>\S.*?)(?:\s+(?:file|folder))?)", re.I)

@@ -8,9 +8,13 @@ and Linux: help wanted) on the public repo. Fix the cause, then delete the line.
 
 from __future__ import annotations
 
+import os
 import sys
 
 import pytest
+
+# What this computer's own user keeps open (brain/keep.py) is not for the tests.
+os.environ["FREEFALL_KEEP_OPEN"] = os.devnull + ".none"
 
 ISSUE = "issue #63"
 

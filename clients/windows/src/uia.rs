@@ -327,7 +327,47 @@ pub fn listed(control_type: i32, name: &str, app: &str) -> Option<&'static str> 
         "group" | "window" => None,
         "text" => (name.len() <= 8 && name.chars().any(|c| c.is_ascii_digit())).then_some(role),
         "document" => (!BROWSERS.contains(&app.to_ascii_lowercase().as_str())).then_some(role),
+        // A button that is a picture and nothing else has no name; the brain
+        // looks at the picture.
+        "button" => Some(role),
         _ => (!name.is_empty()).then_some(role),
+    }
+}
+
+/// What a button without a name is called elsewhere: its tooltip, or the id
+/// its maker gave it ("copyButton", "btn-undo"). "" when neither says it.
+pub fn other_name(help: &str, id: &str) -> String {
+    let help = help.trim();
+    if !help.is_empty() && help.chars().count() <= 60 {
+        return help.to_string();
+    }
+    let id = id.trim();
+    if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') {
+        return String::new();
+    }
+    let mut spaced = String::new();
+    let mut before = ' ';
+    for c in id.chars() {
+        if c == '-' || c == '_' {
+            spaced.push(' ');
+        } else {
+            if c.is_ascii_uppercase() && before.is_ascii_lowercase() {
+                spaced.push(' ');
+            }
+            spaced.push(c.to_ascii_lowercase());
+        }
+        before = c;
+    }
+    let words: Vec<&str> = spaced
+        .split_whitespace()
+        .filter(|w| !["button", "btn", "icon", "id", "part", "toggle"].contains(w))
+        .collect();
+    // Only an id that says it is a button: "root" and "content" name nothing.
+    let says = words.len() < spaced.split_whitespace().count() && words.iter().all(|w| w.len() >= 2);
+    if says && (1..=3).contains(&words.len()) {
+        words.join(" ")
+    } else {
+        String::new()
     }
 }
 
@@ -529,7 +569,14 @@ mod tests {
     fn what_can_be_pressed_or_typed_in_is_listed() {
         use control::*;
         assert_eq!(listed(BUTTON, "Search", "chrome"), Some("button"));
-        assert_eq!(listed(BUTTON, " ", "chrome"), None, "a name nobody can say");
+        assert_eq!(listed(BUTTON, " ", "chrome"), Some("button"), "a picture and nothing else");
+        assert_eq!(listed(IMAGE, " ", "chrome"), None);
+        assert_eq!(other_name("Copy to clipboard", "x"), "Copy to clipboard");
+        assert_eq!(other_name("", "copyButton"), "copy");
+        assert_eq!(other_name("", "btn-try-again"), "try again");
+        for id in ["", "root", "radix-:r1:", "Button", "a1b2c3", "view_4711"] {
+            assert_eq!(other_name("", id), "", "{id}");
+        }
         assert_eq!(listed(IMAGE, "Studio Kwix", "chrome"), Some("image"));
         assert_eq!(listed(TEXT, "3", "chrome"), Some("text"));
         assert_eq!(listed(TEXT, "A long line about 3 mugs", "chrome"), None);

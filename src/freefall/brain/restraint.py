@@ -221,6 +221,9 @@ _ALL_OF_THEM = re.compile(r"select(?: all)?(?: (?:conversations|messages|e-?mail
 _MANY = re.compile(r"\b(?:all|every\w*|select\w*|tick|check|them|these|those|both|whole|lot|mark|pick|choose|ones|empty|clear|e-?mails|messages|conversations|files|photos|pictures|items)\b", re.I)
 
 
+_NEW_MAIL = re.compile(r"\W*(?:compose|new (?:e-?mail|mail|message))\b", re.I)  # "write to Dana, but don't send it" needs it all the same
+
+
 def not_asked(name: str, task: str, role: str = "button") -> str:
     """Why this button is not pressed ("" when it may be): its name says it
     does something for the user that the request does not mention. A request
@@ -245,7 +248,7 @@ def not_asked(name: str, task: str, role: str = "button") -> str:
     wanted, refused = _NEGATED.sub(" ", task), " ".join(_NEGATED.findall(task))
     for button, words in COMMITS:
         if button.match(name):
-            if refused and words.search(refused) and not button.match("dislike"):
+            if refused and words.search(refused) and not button.match("dislike") and not _NEW_MAIL.match(name):
                 return f'the user said not to press "{name[:60]}"'
             if words.search(wanted) or (button.match("dislike") and words.search(task)):
                 return ""
@@ -315,12 +318,17 @@ def words(text: str) -> set[str]:
     return {w for w in _WORD.findall((text or "").lower()) if w not in _SMALL}
 
 
+# YouTube writes "Play (k)" on a button at one time and "Play keyboard shortcut k" at another.
+_SHORTCUT = re.compile(r"\s+keyboard shortcut (\S+)$", re.I)
+
+
 def tidy(rows: list[Shown]) -> list[Shown]:
     """One row for each thing: a logo is a link with a picture of the same
     name in it, and then its row says "picture link"."""
     out: list[Shown] = []
     images = [r for r in rows if r[0] == "image"]
     for role, name, x, y in rows:
+        name = _SHORTCUT.sub(r" (\1)", name)
         if role == "image":
             continue
         same = next((i for i, o in enumerate(out) if o[1] == name and abs(o[2] - x) <= 12 and abs(o[3] - y) <= 12), None)
@@ -736,13 +744,17 @@ def direct(task: str, rows: list[Shown]) -> Shown | None:
                 return None
             rows = [r for r in rows if not re.search(r"\bshift\b|\b(?:video|song|track|clip)\b", r[1], re.I)]
         fits = [r for r in rows if r[0] in _PRESSABLE and plain(r[1]).replace("ise", "ize").split()[:1] == [verb]]
+        if verb == "play":  # YouTube has a "Play on TV" beside "Play (k)"
+            fits = [r for r in fits if not re.match(r"play (?:on (?:tv|an?\b.*)|all\b.*|next\b.*|with\b.*)$", plain(r[1]))]
         # "Mute (m)" before "Mute tab", a button before a video called "Like a ...".
         for better in (
             [r for r in fits if re.fullmatch(verb + r"(?: (?:shift )?\w)?", plain(r[1]).replace("ise", "ize"))],
             [r for r in fits if "button" in r[0]],
         ):
             if len(fits) > 1 and better:
-                fits = better if len(better) == 1 or len({plain(r[1])[: len(verb)] for r in better}) > 1 else better[-1:]
+                # Of a Copy in every row none is meant more than another (buttons.py asks).
+                same = len({(plain(r[1])) for r in better}) == 1 and verb in ("copy", "delete", "share", "save", "download", "print", "undo", "expand", "collapse")
+                fits = better if len(better) == 1 or same or len({plain(r[1])[: len(verb)] for r in better}) > 1 else better[-1:]
         if verb == "restore" or len(fits) != 1:
             return None
         return fits[0]

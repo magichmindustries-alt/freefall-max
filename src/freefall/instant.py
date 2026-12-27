@@ -268,7 +268,7 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...] | None:
 
 
 _REPEAT = re.compile(
-    r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
+    r"^(?:(again|once\s+more|one\s+more\s+time|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
     re.I,
 )
